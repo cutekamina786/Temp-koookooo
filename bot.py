@@ -272,7 +272,7 @@ def build_no_access_markup(uid: int) -> InlineKeyboardMarkup:
         btns.append(InlineKeyboardButton(f"🟢 Activate Free Trial ({t_cfg['episodes']} Eps / {t_cfg['hours']}h)", callback_data="trial:activate"))
     elif trial:
         btns.append(InlineKeyboardButton("🟢 Trial Details", callback_data="trial:details"))
-    btns.append(InlineKeyboardButton("🔵 View Premium Plans", callback_data="premium:info"))
+    btns.append(InlineKeyboardButton("🔵View Premium Plans", callback_data="premium:info"))
     # 2-column grid: pair buttons two per row, last odd one gets its own row
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     return InlineKeyboardMarkup(rows)
