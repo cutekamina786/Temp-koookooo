@@ -102,6 +102,7 @@ from helpers import (
     extract_lang_from_url,
     parse_range,
     sanitize_filename,
+    safe_show_id,
     human_size,
     human_time,
     progress_bar,
@@ -272,7 +273,7 @@ def build_no_access_markup(uid: int) -> InlineKeyboardMarkup:
         btns.append(InlineKeyboardButton(f"🟢 Activate Free Trial ({t_cfg['episodes']} Eps / {t_cfg['hours']}h)", callback_data="trial:activate"))
     elif trial:
         btns.append(InlineKeyboardButton("🟢 Trial Details", callback_data="trial:details"))
-    btns.append(InlineKeyboardButton("🔵View Premium Plans", callback_data="premium:info"))
+    btns.append(InlineKeyboardButton("🔵 View Premium Plans", callback_data="premium:info"))
     # 2-column grid: pair buttons two per row, last odd one gets its own row
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     return InlineKeyboardMarkup(rows)
@@ -5592,7 +5593,7 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
                 )
 
     total = kuku.get_total_episodes()
-    show_dir = config.DOWNLOAD_DIR / f"{kuku.show_id} - {sanitize_filename(kuku.title)}"
+    show_dir = config.DOWNLOAD_DIR / f"{safe_show_id(kuku.show_id)} - {sanitize_filename(kuku.title, max_bytes=100)}"
     show_dir.mkdir(parents=True, exist_ok=True)
 
     fmt = "mp4 (video)" if mode == "video" else kuku.audio_format
@@ -5736,7 +5737,7 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
         story_artist = custom_artist if custom_artist else default_story_artist
         log.info(f"Processing [{pos}/{len(indices)}] ep {idx}: '{ep_title}' ({mode}, fresh={force_fresh})")
 
-        audio_thumb_path = config.TEMP_DIR / f"audio_thumb_{kuku.show_id}.jpg"
+        audio_thumb_path = config.TEMP_DIR / f"audio_thumb_{safe_show_id(kuku.show_id)}.jpg"
         if not audio_thumb_path.exists() and kuku.get_cover_url():
             try:
                 await asyncio.to_thread(download_audio_thumbnail, kuku.get_cover_url(), audio_thumb_path)
@@ -5920,8 +5921,8 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
             uploaded_msg = None
             log.info(f"Uploading ep {idx}: '{title}' to chat {msg.chat.id} (duration: {duration_s}s, mode: {mode})")
             if mode == "video":
-                thumb_path = config.TEMP_DIR / f"thumb_{kuku.show_id}_{idx}.jpg"
-                thumb_small = config.TEMP_DIR / f"thumb_{kuku.show_id}_{idx}_small.jpg"
+                thumb_path = config.TEMP_DIR / f"thumb_{safe_show_id(kuku.show_id)}_{idx}.jpg"
+                thumb_small = config.TEMP_DIR / f"thumb_{safe_show_id(kuku.show_id)}_{idx}_small.jpg"
                 has_thumb = False
                 try:
                     cover_url = kuku.get_cover_url()

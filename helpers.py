@@ -1,4 +1,5 @@
 import re
+import hashlib
 from urllib.parse import urlparse, parse_qs, unquote
 
 
@@ -126,6 +127,20 @@ def sanitize_filename(name: str, max_len: int = 150, max_bytes: int = 120) -> st
     if len(name.encode("utf-8")) > max_bytes:
         name = name.encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
     return name.strip(" .") or "untitled"
+
+
+def safe_show_id(show_id, max_bytes: int = 40) -> str:
+    """Short, filesystem-safe version of show_id.
+
+    show_id can be a long URL-encoded slug (non-English stories), so it must be
+    shortened too. A small hash keeps it unique when it had to be truncated.
+    """
+    raw = str(show_id or "")
+    if raw.isdigit() and len(raw) <= max_bytes:
+        return raw
+    clean = sanitize_filename(raw, max_bytes=max_bytes)
+    h = hashlib.md5(raw.encode("utf-8")).hexdigest()[:6]
+    return f"{clean}_{h}".replace(" ", "_")
 
 
 def human_size(num_bytes: float) -> str:
