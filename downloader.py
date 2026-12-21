@@ -766,6 +766,17 @@ class KuKuFM:
     def sanitize(name: str) -> str:
         return sanitize_filename(name)
 
+    def _title_is_placeholder(self) -> bool:
+        """True when title is just the slug (raw or decoded) i.e. real title not found yet."""
+        t = (self.title or "").strip()
+        if not t or t == self.slug:
+            return True
+        try:
+            from urllib.parse import unquote as _unq
+            return t == _unq(self.slug).replace("-", " ").strip()
+        except Exception:
+            return False
+
     def _load_show(self):
         if self.session.has_credentials and not self.session.access_token:
             self.session.refresh_access_token()
@@ -801,7 +812,11 @@ class KuKuFM:
             )
         else:
             self.show_id = self.slug
-            self.title = self.slug
+            try:
+                from urllib.parse import unquote as _unq
+                self.title = _unq(self.slug).replace("-", " ").strip() or self.slug
+            except Exception:
+                self.title = self.slug
             self.genres = ""
             if self.preferred_lang not in ("all", "any", ""):
                 self.language = self.preferred_lang.title()
@@ -858,7 +873,7 @@ class KuKuFM:
             if isinstance(ch_obj, dict) and ch_obj:
                 if not self.show_id and ch_obj.get("id"):
                     self.show_id = str(ch_obj.get("id"))
-                if self.title == self.slug and ch_obj.get("title"):
+                if self._title_is_placeholder() and ch_obj.get("title"):
                     self.title = str(ch_obj.get("title"))
                 if not self.cover_url:
                     self.cover_url = _extract_cover_url(ch_obj)
@@ -925,7 +940,7 @@ class KuKuFM:
             raw_l = extract_show_language(node)
             if raw_l:
                 self.language = normalize_lang_name(raw_l).title()
-        if (not self.title or self.title == self.slug) and node.get("title"):
+        if (not self.title or self._title_is_placeholder()) and node.get("title"):
             self.title = str(node.get("title")).strip()
         if not self.total_episodes:
             try:

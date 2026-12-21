@@ -1,5 +1,5 @@
 import re
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 
 def extract_kuku_url(text: str) -> str:
@@ -105,10 +105,27 @@ def parse_range(text: str, max_ep: int) -> list:
     return sorted(selected)
 
 
-def sanitize_filename(name: str, max_len: int = 150) -> str:
-    name = re.sub(r'[\\/*?:"<>|]', "", name or "").strip()
+def sanitize_filename(name: str, max_len: int = 150, max_bytes: int = 120) -> str:
+    """Make a safe file/folder name.
+
+    - Decodes percent-encoded text (URL slugs such as %E0%AE%9A... -> Tamil text)
+    - Strips illegal characters
+    - Limits BOTH characters and UTF-8 bytes (Linux limit is 255 bytes per name;
+      Tamil/Hindi chars are 3 bytes each, so a char limit alone is not enough
+      and caused "OSError: [Errno 36] File name too long").
+    """
+    name = name or ""
+    try:
+        if "%" in name:
+            name = unquote(name)
+    except Exception:
+        pass
+    name = re.sub(r'[\\/*?:"<>|\x00-\x1f]', "", name).strip()
     name = re.sub(r"\s+", " ", name)
-    return name[:max_len]
+    name = name[:max_len]
+    if len(name.encode("utf-8")) > max_bytes:
+        name = name.encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
+    return name.strip(" .") or "untitled"
 
 
 def human_size(num_bytes: float) -> str:
