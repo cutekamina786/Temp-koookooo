@@ -7,3 +7,5 @@ python-dotenv==1.0.1
 Pillow>=10.0.0
 pymongo>=4.7.0
 Flask>=3.0.0
+# Static ffmpeg binary: used automatically when no apt/system ffmpeg is available (e.g. Heroku without apt buildpack)
+imageio-ffmpeg>=0.5.1

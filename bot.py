@@ -93,6 +93,7 @@ from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, 
 from pyrogram.errors import FloodWait
 
 from config import config
+import ffmpeg_setup
 from downloader import KuKuFMSession, KuKuFM, SUPPORTED_LANGUAGES, extract_show_language, normalize_lang_name
 from helpers import (
     extract_kuku_url,
@@ -145,6 +146,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 log = logging.getLogger("kukufm-bot")
+log.info(f"ffmpeg binary: {ffmpeg_setup.ffmpeg_bin()} | ffprobe: {ffmpeg_setup.ffprobe_bin() or 'not installed (using ffmpeg -i fallback)'}")
 
 _ORIG_TIME = time.time
 _ORIG_TIME_NS = getattr(time, "time_ns", None)
@@ -5889,15 +5891,9 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
 
                 vid_w, vid_h = 720, 720
                 try:
-                    import subprocess, json
-                    cmd = ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', str(path)]
-                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-                    if res.returncode == 0:
-                        dim_data = json.loads(res.stdout)
-                        streams = dim_data.get('streams', [])
-                        if streams:
-                            vid_w = int(streams[0].get('width') or 720)
-                            vid_h = int(streams[0].get('height') or 720)
+                    _size = await asyncio.to_thread(ffmpeg_setup.probe_video_size, path)
+                    if _size:
+                        vid_w, vid_h = _size
                 except Exception:
                     pass
 

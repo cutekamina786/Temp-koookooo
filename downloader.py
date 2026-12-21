@@ -1,5 +1,6 @@
 import re
 import json
+import logging
 import time
 import threading
 import subprocess
@@ -11,6 +12,9 @@ import requests
 
 from config import config
 from helpers import sanitize_filename
+import ffmpeg_setup
+
+log = logging.getLogger("downloader")
 
 SUPPORTED_LANGUAGES = [
     "all",
@@ -1079,26 +1083,18 @@ class KuKuFM:
             pass
         return hls_url
 
+    @staticmethod
+    def _clean_ffmpeg_error(lines) -> str:
+        """Last ffmpeg error lines, links removed (signed CDN urls must never reach a chat)."""
+        text = " | ".join(str(l).strip() for l in list(lines)[-4:] if str(l).strip())
+        text = re.sub(r"https?://\S+", "<url>", text)
+        return text[-350:]
+
     def _probe_duration(self, path: Path) -> float:
         try:
-            cmd = [
-                "ffprobe", "-v", "error",
-                "-show_entries", "format=duration:stream=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                str(path),
-            ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-            if res.returncode == 0 and res.stdout.strip():
-                for line in res.stdout.strip().splitlines():
-                    try:
-                        val = float(line.strip())
-                        if val > 0:
-                            return val
-                    except ValueError:
-                        continue
+            return float(ffmpeg_setup.probe_duration(path))
         except Exception:
-            pass
-        return 0.0
+            return 0.0
 
     def get_stream_info(self, ep: Dict[str, Any], mode: str = "audio") -> Tuple[str, int]:
         ep_id = ep.get("id")
@@ -1249,7 +1245,7 @@ class KuKuFM:
             cookie_header = "; ".join(
                 f"{k}={v}" for k, v in self.session.cloudfront_cookies.items()
             )
-            cmd = ["ffmpeg", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
+            cmd = [ffmpeg_setup.ffmpeg_bin(), "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
             if cookie_header:
                 cmd += ["-headers", f"Cookie: {cookie_header}\r\n"]
             cmd += ["-i", stream_url]
@@ -1283,13 +1279,35 @@ class KuKuFM:
                 cmd += ["-vn", "-c:a", "copy", str(out_file)]
 
             started = time.time()
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-            )
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+            except FileNotFoundError:
+                raise RuntimeError(
+                    "ffmpeg is not installed on this server. Heroku: add the heroku-buildpack-apt buildpack "
+                    "above heroku/python (Aptfile: ffmpeg) and redeploy, or keep imageio-ffmpeg in requirements.txt."
+                )
+
+            # drain stderr in the background (keeps ffmpeg from blocking and keeps the real error)
+            err_lines: List[str] = []
+
+            def _drain_err(pipe=proc.stderr, sink=err_lines):
+                try:
+                    for ln in pipe:
+                        ln = ln.strip()
+                        if ln:
+                            sink.append(ln)
+                            del sink[:-40]
+                except Exception:
+                    pass
+
+            err_thread = threading.Thread(target=_drain_err, daemon=True)
+            err_thread.start()
 
             last_pct = 0.0
             for line in proc.stdout:
@@ -1311,19 +1329,28 @@ class KuKuFM:
                         continue
 
             proc.wait()
+            err_thread.join(timeout=2)
             rc = proc.returncode
+            last_err = self._clean_ffmpeg_error(err_lines)
 
             if rc != 0 or not out_file.exists() or out_file.stat().st_size == 0:
                 if progress_cb:
                     progress_cb(0.0, "retrying with fresh CDN cookies...")
                 self.session.refresh_cloudfront_cookies(sample_url=stream_url)
-                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                 if res.returncode != 0 or not out_file.exists() or out_file.stat().st_size == 0:
+                    retry_err = self._clean_ffmpeg_error((res.stderr or "").splitlines())
+                    last_err = retry_err or last_err
+                    rc = res.returncode
                     if out_file.exists():
                         out_file.unlink(missing_ok=True)
+                    log.error("ffmpeg failed for '%s' (stream %s/%s, exit %s): %s",
+                              title, s_idx + 1, len(stream_candidates), rc, last_err or "no error output")
                     if s_idx < len(stream_candidates) - 1:
                         continue
-                    return title, None
+                    raise RuntimeError(
+                        f"ffmpeg could not download '{title}' (exit {rc}): {last_err or 'no error output'}"
+                    )
 
             actual = self._probe_duration(out_file)
             is_preview = (
