@@ -81,6 +81,7 @@ def _episode_thumb_path(uid: int, default_path: Optional[str], cover_on: bool) -
 
 import asyncio
 import email.utils
+import json
 import logging
 import re
 import time
@@ -2402,6 +2403,29 @@ async def cmd_remove_caption(_, msg: Message):
     await msg.reply_text(f"{Emojis.CHECK} Custom caption removed. Reset to **Default (Episode Title)**.")
 
 
+def _saved_stories_view(stories: list):
+    """Text + buttons of the saved stories list.
+    * no raw slug in the text (Tamil / Hindi slugs are percent-encoded gibberish: %E0%AE%9A...)
+    * the button carries _cb_slug(slug): a long slug is never cut any more, so every story loads."""
+    from urllib.parse import unquote
+    lines_out = [f"💾 **Your Saved Stories ({len(stories)})**\n"]
+    btn_rows = []
+    for i, s in enumerate(stories[:25], 1):
+        st_slug = str(s.get("slug") or "")
+        st_title = str(s.get("title") or "").strip()
+        if not st_title or st_title == st_slug:
+            st_title = unquote(st_slug).replace("-", " ").strip() or st_slug      # readable fallback
+        st_eps = s.get("total_episodes") or 0
+        st_lang = (s.get("language") or "").strip()
+        lang_part = f" • `{st_lang}`" if st_lang else ""
+        lines_out.append(f"{i}. **{st_title}** (`{st_eps}` eps{lang_part})")
+        btn_rows.append([
+            InlineKeyboardButton(f"📥 {st_title[:28]}", callback_data=f"saved_load:{_cb_slug(st_slug)}"),
+            InlineKeyboardButton("🗑", callback_data=f"saved_del:{_cb_slug(st_slug)}"),
+        ])
+    return "\n".join(lines_out), (InlineKeyboardMarkup(btn_rows) if btn_rows else None)
+
+
 @app.on_message(filters.command(["saved_stories", "saves"]) & filters.private)
 async def cmd_saved_stories(_, msg: Message):
     uid = msg.from_user.id
@@ -2409,27 +2433,14 @@ async def cmd_saved_stories(_, msg: Message):
     if not stories:
         return await msg.reply_text("📂 You have no saved stories yet. Tap **💾 Save Story** on any story card to save it.")
 
-    lines_out = [f"💾 **Your Saved Stories ({len(stories)})**\n"]
-    btn_rows = []
-    for i, s in enumerate(stories[:25], 1):
-        st_title = s.get("title") or s.get("slug")
-        st_slug = s.get("slug")
-        st_eps = s.get("total_episodes") or 0
-        st_lang = (s.get("language") or "").strip()
-        lang_part = f" • `{st_lang}`" if st_lang else ""
-        lines_out.append(f"{i}. **{st_title}** (`{st_eps}` eps{lang_part}) — `{st_slug}`")
-        btn_rows.append([
-            InlineKeyboardButton(f"📥 {st_title[:28]}", callback_data=f"saved_load:{st_slug[:48]}"),
-            InlineKeyboardButton("🗑", callback_data=f"saved_del:{st_slug[:48]}"),
-        ])
-
-    await msg.reply_text("\n".join(lines_out), reply_markup=InlineKeyboardMarkup(btn_rows) if btn_rows else None)
+    text, markup = _saved_stories_view(stories)
+    await msg.reply_text(text, reply_markup=markup)
 
 
 @app.on_callback_query(filters.regex(r"^saved_load:(.+)$"))
 async def cb_saved_load(client: Client, query: CallbackQuery):
     uid = query.from_user.id
-    slug = query.matches[0].group(1).strip()
+    slug = _unslug(query.matches[0].group(1).strip())
     await query.answer("Loading saved story...")
     await load_and_show_target(client, query.message, slug, reply_to_msg_id=query.message.id, uid=uid)
 
@@ -2437,24 +2448,14 @@ async def cb_saved_load(client: Client, query: CallbackQuery):
 @app.on_callback_query(filters.regex(r"^saved_del:(.+)$"))
 async def cb_saved_del(_, query: CallbackQuery):
     uid = query.from_user.id
-    slug = query.matches[0].group(1).strip()
+    slug = _unslug(query.matches[0].group(1).strip())
     remove_user_saved_story(uid, slug)
     await query.answer("Removed from saved stories!", show_alert=False)
     stories = list_user_saved_stories(uid)
     if not stories:
         return await safe_edit(query.message, "📂 No saved stories remaining.")
-    lines_out = [f"💾 **Your Saved Stories ({len(stories)})**\n"]
-    btn_rows = []
-    for i, s in enumerate(stories[:25], 1):
-        st_title = s.get("title") or s.get("slug")
-        st_slug = s.get("slug")
-        st_eps = s.get("total_episodes") or 0
-        lines_out.append(f"{i}. **{st_title}** (`{st_eps}` eps) — `{st_slug}`")
-        btn_rows.append([
-            InlineKeyboardButton(f"📥 {st_title[:28]}", callback_data=f"saved_load:{st_slug[:48]}"),
-            InlineKeyboardButton("🗑", callback_data=f"saved_del:{st_slug[:48]}"),
-        ])
-    await safe_edit(query.message, "\n".join(lines_out), markup=InlineKeyboardMarkup(btn_rows))
+    text, markup = _saved_stories_view(stories)
+    await safe_edit(query.message, text, markup=markup)
 
 
 @app.on_message(filters.command("start") & filters.private)
@@ -3366,6 +3367,7 @@ async def cb_toggle_mode(_, query: CallbackQuery):
         state["mode"] = mode
 
     await query.answer(f"Switched to {mode.upper()} mode!")
+    _remember_last_show(uid, slug, mode)
     await _edit_card_inplace(query, slug, mode, uid, state, with_text=True)
 
 
@@ -3514,6 +3516,7 @@ async def cb_dl_cancel_active(_, query: CallbackQuery):
 async def send_show_card(client: Client, chat_id: int, kuku: KuKuFM, mode: str, reply_to_msg_id: Optional[int] = None, status_msg: Optional[Message] = None, uid: int = 0):
     owner_uid = uid or (reply_to_msg_id and chat_id) or chat_id
     st = USER_STATE.get(owner_uid) or {}
+    _remember_last_show(owner_uid, kuku.slug, mode)
     info_html = format_show_card_html(kuku, mode, uid=owner_uid, state=st)
     markup = get_mode_keyboard(kuku.slug, mode, uid=owner_uid, state=st)
     cover_url = _resolve_active_cover_url(owner_uid, kuku, state=st)
@@ -4375,6 +4378,37 @@ async def _cmk_command_capture_interceptor(_, msg: Message):
     msg.continue_propagation()
 
 
+def _remember_last_show(uid: int, slug: str, mode: str) -> None:
+    """Persist the story the user is looking at, so an episode range typed after a bot restart
+    (Heroku restarts dynos at least once a day and the in-memory state is lost) still works."""
+    try:
+        db_set_setting(f"last_show_{int(uid)}", json.dumps({"slug": slug, "mode": mode}))
+    except Exception as e:
+        log.debug(f"remember_last_show failed: {e}")
+
+
+def _looks_like_range(text: str) -> bool:
+    t = (text or "").strip()
+    return bool(t) and (t.lower() == "all" or bool(re.fullmatch(r"[\d\s,\-–—]+", t) and re.search(r"\d", t)))
+
+
+async def _recover_last_show(uid: int) -> Optional[dict]:
+    """Rebuild the lost session state from the last story card of this user (None if impossible)."""
+    try:
+        raw = db_get_setting(f"last_show_{int(uid)}", "") or ""
+        data = json.loads(raw) if raw else {}
+        slug = str(data.get("slug") or "").strip()
+        if not slug:
+            return None
+        kuku = await _load_kuku_full(slug, get_user_lang(uid))
+        state = {"kuku": kuku, "mode": data.get("mode") or "audio"}
+        USER_STATE[uid] = state
+        return state
+    except Exception as e:
+        log.warning(f"Could not restore last show for {uid}: {e}")
+        return None
+
+
 @app.on_message(filters.private & filters.text & ~filters.command([
     "start", "help", "cancel", "dl", "fix", "whoami", "stats", "adduser",
     "removeuser", "users", "broadcast", "admin", "addadmin", "removeadmin",
@@ -4814,7 +4848,15 @@ async def handle_text_messages(client: Client, msg: Message):
         return await execute_search(msg, text)
 
     if not state or "kuku" not in state:
-        return
+        if not _looks_like_range(text):
+            return                                   # normal chat text: nothing to do
+        state = await _recover_last_show(uid)        # bot restarted / session lost -> restore the story
+        if not state:
+            return await msg.reply_text(
+                f"{Emojis.CROSS} Your session expired (the bot was restarted).\n"
+                "Open the story again - send its name or link, or use /saved_stories - "
+                "then send the episode numbers."
+            )
 
     log.info(f"Received range '{msg.text}' from {uid}")
     kuku: KuKuFM = state["kuku"]

@@ -13,6 +13,7 @@ import requests
 from config import config
 from helpers import sanitize_filename
 import ffmpeg_setup
+from urllib.parse import urljoin, urlparse
 
 log = logging.getLogger("downloader")
 
@@ -399,7 +400,17 @@ class KuKuFMSession:
             self.s.cookies.set("jwtToken", self.access_token, domain=".kukufm.com")
             return self.access_token
 
-    def refresh_cloudfront_cookies(self, sample_url: Optional[str] = None) -> bool:
+    def refresh_cloudfront_cookies(self, sample_url: Optional[str] = None, reset: bool = False) -> bool:
+        if reset:
+            # CloudFront cookies are valid for ONE story / path only. Cookies kept from a previous
+            # episode or story make the CDN answer 403 for the next one, so start clean.
+            self.cloudfront_cookies = {}
+            try:
+                for c in list(self.s.cookies):
+                    if c.name.startswith("CloudFront-"):
+                        self.s.cookies.clear(c.domain, c.path, c.name)
+            except Exception:
+                pass
         if sample_url:
             try:
                 self.s.head(sample_url, allow_redirects=True, timeout=10)
@@ -1067,21 +1078,168 @@ class KuKuFM:
         return None
 
     def _resolve_hls(self, hls_url: str) -> str:
+        """Best variant of a master playlist. A signed master url (?Policy=...&Signature=...) keeps
+        its signature on the variant url - without it the CDN answers 403."""
         try:
             r = self.session.get(hls_url, timeout=10)
-            if r.ok and "#EXT-X-STREAM-INF" in r.text:
+            if not r.ok:
+                log.warning("HLS master playlist answered HTTP %s", r.status_code)
+            elif "#EXT-X-STREAM-INF" in r.text:
                 variants = re.findall(
                     r'#EXT-X-STREAM-INF:[^\n]*BANDWIDTH=(\d+)[^\n]*\n([^\n]+)',
                     r.text,
                 )
                 if variants:
                     variants.sort(key=lambda x: int(x[0]), reverse=True)
-                    sub = variants[0][1].strip()
-                    base = hls_url.rsplit("/", 1)[0]
-                    return sub if sub.startswith("http") else f"{base}/{sub}"
+                    full = urljoin(hls_url, variants[0][1].strip())
+                    query = urlparse(hls_url).query
+                    if query and "?" not in full:
+                        full = f"{full}?{query}"
+                    return full
+        except Exception as e:
+            log.warning("HLS master playlist could not be read: %s", e)
+        return hls_url
+
+    # ------------------------------------------------------------------
+    # CDN access helpers (used when a plain ffmpeg call gets 403 Forbidden)
+    # ------------------------------------------------------------------
+    def _cdn_headers(self) -> Dict[str, str]:
+        hdrs = {
+            "Referer": "https://kukufm.com/",
+            "Origin": "https://kukufm.com",
+            "Accept": "*/*",
+        }
+        tok = getattr(self.session, "access_token", None)
+        if tok:
+            hdrs["Authorization"] = f"jwt {tok}"
+        return hdrs
+
+    def _ffmpeg_input_args(self, cookie_only: bool = False) -> List[str]:
+        """ffmpeg input options: CloudFront cookies only (old behaviour) or the full browser-like
+        request (user agent, referer, jwt, every session cookie)."""
+        cf = "; ".join(f"{k}={v}" for k, v in self.session.cloudfront_cookies.items())
+        if cookie_only:
+            return ["-headers", f"Cookie: {cf}\r\n"] if cf else []
+        jar = {}
+        try:
+            for c in self.session.s.cookies:
+                jar[c.name] = c.value
         except Exception:
             pass
-        return hls_url
+        jar.update(self.session.cloudfront_cookies)
+        parts = [f"{k}: {v}\r\n" for k, v in self._cdn_headers().items()]
+        if jar:
+            parts.append("Cookie: " + "; ".join(f"{k}={v}" for k, v in jar.items()) + "\r\n")
+        ua = self.session.s.headers.get("User-Agent") or "Mozilla/5.0"
+        return ["-user_agent", str(ua), "-headers", "".join(parts)]
+
+    def _build_local_playlist(self, url: str, out_dir: Path, tag: str, _depth: int = 0) -> Optional[Path]:
+        """Download the playlist ourselves (with the logged-in session) and save a copy whose
+        every playlist / segment / key url is absolute AND carries the signature of the original
+        url. ffmpeg then reads the local file. Returns None when the playlist can not be fetched."""
+        try:
+            r = self.session.get(url, headers=self._cdn_headers(), timeout=15)
+        except Exception as e:
+            log.warning("HLS playlist fetch error: %s", e)
+            return None
+        if not r.ok or "#EXTM3U" not in r.text:
+            log.warning("HLS playlist fetch answered HTTP %s", r.status_code)
+            return None
+
+        query = urlparse(url).query
+
+        def absolutize(u: str) -> str:
+            full = urljoin(url, u.strip())
+            if query and "?" not in full:
+                full = f"{full}?{query}"
+            return full
+
+        text = r.text
+        if "#EXT-X-STREAM-INF" in text and _depth < 2:
+            best_uri, best_bw = None, -1
+            lines = text.splitlines()
+            for i, line in enumerate(lines):
+                if line.startswith("#EXT-X-STREAM-INF"):
+                    m = re.search(r"BANDWIDTH=(\d+)", line)
+                    bw = int(m.group(1)) if m else 0
+                    nxt = next((l.strip() for l in lines[i + 1:] if l.strip() and not l.startswith("#")), None)
+                    if nxt and bw > best_bw:
+                        best_uri, best_bw = nxt, bw
+            if best_uri:
+                return self._build_local_playlist(absolutize(best_uri), out_dir, tag, _depth + 1)
+
+        out_lines = []
+        for line in text.splitlines():
+            st = line.strip()
+            if not st:
+                continue
+            if st.startswith("#"):
+                if 'URI="' in st:
+                    st = re.sub(r'URI="([^"]+)"', lambda m: f'URI="{absolutize(m.group(1))}"', st)
+                out_lines.append(st)
+            else:
+                out_lines.append(absolutize(st))
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            path = out_dir / f".hls_{tag}_{_depth}.m3u8"
+            path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+            return path
+        except Exception as e:
+            log.warning("HLS local playlist could not be written: %s", e)
+            return None
+
+    def _run_ffmpeg(self, cmd: List[str], out_file: Path, expected_duration: float,
+                    progress_cb: Optional[Callable[[float, str], None]]) -> Tuple[int, str]:
+        """Run one ffmpeg command. Returns (exit code, cleaned error text); out_file is only
+        valid when the code is 0."""
+        started = time.time()
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        except FileNotFoundError:
+            raise RuntimeError(
+                "ffmpeg is not installed on this server. Heroku: add the heroku-buildpack-apt buildpack "
+                "above heroku/python (Aptfile: ffmpeg) and redeploy, or keep imageio-ffmpeg in requirements.txt."
+            )
+
+        err_lines: List[str] = []
+
+        def _drain_err(pipe=proc.stderr, sink=err_lines):
+            try:
+                for ln in pipe:
+                    ln = ln.strip()
+                    if ln:
+                        sink.append(ln)
+                        del sink[:-40]
+            except Exception:
+                pass
+
+        err_thread = threading.Thread(target=_drain_err, daemon=True)
+        err_thread.start()
+
+        last_pct = 0.0
+        for line in proc.stdout:
+            line = line.strip()
+            if "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            if key == "out_time_ms" and expected_duration > 0:
+                try:
+                    secs = int(value) / 1_000_000
+                    pct = min((secs / expected_duration) * 100.0, 99.9)
+                    if progress_cb and pct - last_pct >= 1.0:
+                        elapsed = time.time() - started
+                        speed = f"{secs / elapsed:.1f}x" if elapsed > 0 else "?"
+                        progress_cb(pct, f"ETA ~{int((expected_duration - secs) / max(secs / elapsed, 0.01))}s, speed {speed}")
+                        last_pct = pct
+                except (ValueError, ZeroDivisionError):
+                    continue
+
+        proc.wait()
+        err_thread.join(timeout=2)
+        rc = proc.returncode
+        if rc == 0 and (not out_file.exists() or out_file.stat().st_size == 0):
+            rc = 1
+        return rc, self._clean_ffmpeg_error(err_lines)
 
     @staticmethod
     def _clean_ffmpeg_error(lines) -> str:
@@ -1236,19 +1394,11 @@ class KuKuFM:
 
         actual = 0.0
         for s_idx, stream_url in enumerate(stream_candidates):
-            if not self.session.cloudfront_cookies or s_idx > 0:
-                self.session.refresh_cloudfront_cookies(sample_url=stream_url)
+            # fresh CloudFront cookies for THIS stream (cookies of another story would give 403)
+            self.session.refresh_cloudfront_cookies(sample_url=stream_url, reset=True)
 
             if progress_cb:
                 progress_cb(1.0, "starting ffmpeg..." if s_idx == 0 else "trying alternate stream...")
-
-            cookie_header = "; ".join(
-                f"{k}={v}" for k, v in self.session.cloudfront_cookies.items()
-            )
-            cmd = [ffmpeg_setup.ffmpeg_bin(), "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
-            if cookie_header:
-                cmd += ["-headers", f"Cookie: {cookie_header}\r\n"]
-            cmd += ["-i", stream_url]
 
             story_title = (self.title or "").strip()
             story_artist = (story_title or self.author or "KukuFM").strip()
@@ -1263,94 +1413,69 @@ class KuKuFM:
                 ep_track_title = f"Ep {index}"
             else:
                 ep_track_title = f"Ep {index} - {ep_body}"
-            cmd += [
+            tail = [
                 "-metadata", f"title={ep_track_title}",
                 "-metadata", f"artist={story_artist}",
                 "-metadata", f"album_artist={story_artist}",
                 "-metadata", f"album={story_title}",
                 "-metadata", f"track={index}/{self.get_total_episodes()}",
             ]
-
             if mode == "video":
-                cmd += ["-c:v", "copy", "-c:a", "copy", "-bsf:a", "aac_adtstoasc", str(out_file)]
+                tail += ["-c:v", "copy", "-c:a", "copy", "-bsf:a", "aac_adtstoasc", str(out_file)]
             elif self.audio_format == "mp3":
-                cmd += ["-vn", "-c:a", "libmp3lame", "-b:a", config.AUDIO_BITRATE, str(out_file)]
+                tail += ["-vn", "-c:a", "libmp3lame", "-b:a", config.AUDIO_BITRATE, str(out_file)]
             else:
-                cmd += ["-vn", "-c:a", "copy", str(out_file)]
+                tail += ["-vn", "-c:a", "copy", str(out_file)]
+            head = [ffmpeg_setup.ffmpeg_bin(), "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
 
-            started = time.time()
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    bufsize=1,
-                )
-            except FileNotFoundError:
-                raise RuntimeError(
-                    "ffmpeg is not installed on this server. Heroku: add the heroku-buildpack-apt buildpack "
-                    "above heroku/python (Aptfile: ffmpeg) and redeploy, or keep imageio-ffmpeg in requirements.txt."
-                )
+            # Three ways to open the stream, tried in this order until one works:
+            #   cookies  - CloudFront cookies only (the original behaviour)
+            #   headers  - full browser-like request: user agent, referer, jwt token, all cookies
+            #   playlist - we download the playlist ourselves and give ffmpeg a local copy
+            #              with absolute, signed urls (fixes streams that only 403 inside ffmpeg)
+            ok = False
+            failures: List[str] = []
+            local_pl: Optional[Path] = None
+            for label in ("cookies", "headers", "playlist"):
+                if label == "cookies":
+                    in_args, src = self._ffmpeg_input_args(cookie_only=True), stream_url
+                elif label == "headers":
+                    in_args, src = self._ffmpeg_input_args(), stream_url
+                else:
+                    if ".m3u8" not in stream_url.lower():
+                        break
+                    if progress_cb:
+                        progress_cb(0.0, "retrying with a direct playlist...")
+                    local_pl = self._build_local_playlist(stream_url, out_dir, f"{index}")
+                    if not local_pl:
+                        failures.append("playlist: could not be downloaded (CDN refused the request)")
+                        break
+                    in_args = [
+                        "-protocol_whitelist", "file,http,https,tcp,tls,crypto,data",
+                        "-allowed_extensions", "ALL",
+                    ] + self._ffmpeg_input_args()
+                    src = str(local_pl)
 
-            # drain stderr in the background (keeps ffmpeg from blocking and keeps the real error)
-            err_lines: List[str] = []
+                rc, last_err = self._run_ffmpeg(head + in_args + ["-i", src] + tail, out_file, expected_duration, progress_cb)
+                if rc == 0:
+                    ok = True
+                    break
+                out_file.unlink(missing_ok=True)
+                failures.append(f"{label}: {(last_err or f'exit {rc}')[:160]}")
+                log.warning("ffmpeg '%s' attempt failed for '%s' (stream %s/%s, exit %s): %s",
+                            label, title, s_idx + 1, len(stream_candidates), rc, last_err or "no error output")
+                self.session.refresh_cloudfront_cookies(sample_url=stream_url, reset=True)
 
-            def _drain_err(pipe=proc.stderr, sink=err_lines):
+            if local_pl:
                 try:
-                    for ln in pipe:
-                        ln = ln.strip()
-                        if ln:
-                            sink.append(ln)
-                            del sink[:-40]
+                    local_pl.unlink(missing_ok=True)
                 except Exception:
                     pass
 
-            err_thread = threading.Thread(target=_drain_err, daemon=True)
-            err_thread.start()
-
-            last_pct = 0.0
-            for line in proc.stdout:
-                line = line.strip()
-                if "=" not in line:
+            if not ok:
+                if s_idx < len(stream_candidates) - 1:
                     continue
-
-                key, _, value = line.partition("=")
-                if key == "out_time_ms" and expected_duration > 0:
-                    try:
-                        secs = int(value) / 1_000_000
-                        pct = min((secs / expected_duration) * 100.0, 99.9)
-                        if progress_cb and pct - last_pct >= 1.0:
-                            elapsed = time.time() - started
-                            speed = f"{secs / elapsed:.1f}x" if elapsed > 0 else "?"
-                            progress_cb(pct, f"ETA ~{int((expected_duration - secs) / max(secs / elapsed, 0.01))}s, speed {speed}")
-                            last_pct = pct
-                    except (ValueError, ZeroDivisionError):
-                        continue
-
-            proc.wait()
-            err_thread.join(timeout=2)
-            rc = proc.returncode
-            last_err = self._clean_ffmpeg_error(err_lines)
-
-            if rc != 0 or not out_file.exists() or out_file.stat().st_size == 0:
-                if progress_cb:
-                    progress_cb(0.0, "retrying with fresh CDN cookies...")
-                self.session.refresh_cloudfront_cookies(sample_url=stream_url)
-                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-                if res.returncode != 0 or not out_file.exists() or out_file.stat().st_size == 0:
-                    retry_err = self._clean_ffmpeg_error((res.stderr or "").splitlines())
-                    last_err = retry_err or last_err
-                    rc = res.returncode
-                    if out_file.exists():
-                        out_file.unlink(missing_ok=True)
-                    log.error("ffmpeg failed for '%s' (stream %s/%s, exit %s): %s",
-                              title, s_idx + 1, len(stream_candidates), rc, last_err or "no error output")
-                    if s_idx < len(stream_candidates) - 1:
-                        continue
-                    raise RuntimeError(
-                        f"ffmpeg could not download '{title}' (exit {rc}): {last_err or 'no error output'}"
-                    )
+                raise RuntimeError(f"ffmpeg could not download '{title}': " + " || ".join(failures[-3:]))
 
             actual = self._probe_duration(out_file)
             is_preview = (
