@@ -1,0 +1,9 @@
+# NOTE: pyrofork does NOT implement Telegram's keyboardButtonStyle
+# so we are using Kurigram instead Pyrofork.
+kurigram>=2.2.25
+TgCrypto==1.2.5
+requests==2.32.3
+python-dotenv==1.0.1
+Pillow>=10.0.0
+pymongo>=4.7.0
+Flask>=3.0.0
