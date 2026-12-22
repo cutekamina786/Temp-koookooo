@@ -223,6 +223,10 @@ app = Client(
 # automatically — no call site in this file needs to change.
 # Disable with env vars PREMIUM_EMOJI=false / COLOR_BUTTONS=false.
 premium_emoji.install()
+try:
+    premium_emoji.install_api_icons()      # Premium icons also on the raw Bot-API (dict) buttons
+except Exception as _e:  # pragma: no cover
+    logging.getLogger("bot").warning("API button icons not enabled: %s", _e)
 
 USER_STATE: Dict[int, Dict[str, Any]] = {}
 ACTIVE_DOWNLOAD_CANCEL: set = set()

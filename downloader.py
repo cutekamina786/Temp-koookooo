@@ -17,6 +17,7 @@ from urllib.parse import urljoin, urlparse
 from show_meta import (
     extract_stats, title_candidates, split_titles, combine_title, genres_to_english,
     english_only_genres, is_latin_text, has_non_latin, format_plays, format_rating,
+    english_title_from_local, local_title_from_english,
 )
 
 log = logging.getLogger("downloader")
@@ -933,6 +934,22 @@ class KuKuFM:
                                         break
                 except Exception:
                     pass
+            # ONE of the two titles is still missing -> translate the one we have
+            try:
+                if show_lang and show_lang != "english":
+                    if self.title_local and not self.title_en:
+                        self.title_en = english_title_from_local(self.title_local, show_lang)
+                    elif self.title_en and not self.title_local:
+                        self.title_local = local_title_from_english(self.title_en, show_lang)
+                    elif not self.title_en and not self.title_local and self.title:
+                        if has_non_latin(self.title):
+                            self.title_local = self.title
+                            self.title_en = english_title_from_local(self.title, show_lang)
+                        else:
+                            self.title_en = self.title
+                            self.title_local = local_title_from_english(self.title, show_lang)
+            except Exception as e:
+                log.debug(f"title translation skipped: {e}")
             if not (self.plays and self.rating):
                 log.info(f"[meta] plays/rating not found for '{self.slug}' "
                          f"(plays={self.plays}, rating={self.rating}, count={self.rating_count})")

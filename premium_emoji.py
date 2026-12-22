@@ -745,3 +745,110 @@ async def send_premium_message(client, chat_id, text: str, **kwargs):
                 raise
             _note_failure(exc)
     return await client.send_message(chat_id, text, parse_mode=enums.ParseMode.DISABLED, **kwargs)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Raw Bot-API buttons (dict rows)  ->  Premium icon on every coloured button
+# ─────────────────────────────────────────────────────────────────────────────
+# Many cards / panels / search lists are sent straight to api.telegram.org with plain dict
+# buttons ({"text": "📥 All Episodes", "callback_data": ..., "style": "primary"}); those never
+# went through the Pyrogram button patch, so they had colours but NO Premium emoji icon.
+# install_api_icons() fixes all of them in one place: for every api.telegram.org request it turns
+# the leading configured emoji of a coloured button into icon_custom_emoji_id. If Telegram refuses
+# the icons, the very same request is repeated untouched, so nothing can break.
+
+def decorate_api_rows(rows):
+    """Copy of dict-button rows where a leading Premium emoji became an icon. (rows, changed)"""
+    if not isinstance(rows, list) or not is_active():
+        return rows, False
+    changed = False
+    out_rows = []
+    for row in rows:
+        if not isinstance(row, list):
+            return rows, False
+        new_row = []
+        for b in row:
+            if (isinstance(b, dict) and isinstance(b.get("text"), str) and "style" in b
+                    and not b.get("icon_custom_emoji_id")):
+                new_text, icon_id = split_button_emoji(b["text"])
+                if icon_id:
+                    b = dict(b, text=new_text, icon_custom_emoji_id=str(icon_id))
+                    changed = True
+            new_row.append(b)
+        out_rows.append(new_row)
+    return (out_rows if changed else rows), changed
+
+
+def _decorate_reply_markup(rm):
+    if isinstance(rm, dict) and isinstance(rm.get("inline_keyboard"), list):
+        rows, changed = decorate_api_rows(rm["inline_keyboard"])
+        if changed:
+            return dict(rm, inline_keyboard=rows), True
+    return rm, False
+
+
+def _files_retryable(files) -> bool:
+    if not files:
+        return True
+    try:
+        for v in (files.values() if isinstance(files, dict) else files):
+            item = v[1] if isinstance(v, tuple) and len(v) > 1 else v
+            if isinstance(v, tuple) and len(v) == 2 and isinstance(v[1], tuple):
+                item = v[1][1] if len(v[1]) > 1 else None
+            if not isinstance(item, (bytes, bytearray)):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _api_answer(resp):
+    """(ok, description) of a Bot API response."""
+    try:
+        body = resp.json() if resp.content else {}
+        return bool(body.get("ok")), str(body.get("description") or "").lower()
+    except Exception:
+        return resp.status_code == 200, ""
+
+
+def install_api_icons() -> None:
+    """Patch requests.post once so every Bot-API call with coloured dict buttons gets icons."""
+    import json as _json
+    try:
+        import requests
+    except Exception:  # pragma: no cover
+        return
+    original = requests.post
+    if getattr(original, "_premium_icons", False):
+        return
+
+    def post(url, data=None, json=None, **kwargs):
+        try:
+            eligible = (isinstance(url, str) and "api.telegram.org/bot" in url
+                        and is_active() and buttons_enabled() and _files_retryable(kwargs.get("files")))
+            if eligible:
+                new_json, new_data, changed = json, data, False
+                if isinstance(json, dict) and "reply_markup" in json:
+                    rm, ch = _decorate_reply_markup(json["reply_markup"])
+                    if ch:
+                        new_json, changed = dict(json, reply_markup=rm), True
+                elif isinstance(data, dict) and isinstance(data.get("reply_markup"), str):
+                    try:
+                        rm, ch = _decorate_reply_markup(_json.loads(data["reply_markup"]))
+                    except Exception:
+                        rm, ch = None, False
+                    if ch:
+                        new_data, changed = dict(data, reply_markup=_json.dumps(rm)), True
+                if changed:
+                    resp = original(url, data=new_data, json=new_json, **kwargs)
+                    ok, desc = _api_answer(resp)
+                    if ok or "not modified" in desc or not any(h in desc for h in _ERROR_HINTS):
+                        return resp
+                    logger.warning("Premium icons refused by Telegram (%s) - resent without icons.", desc)
+        except Exception as exc:  # never let the helper break a request
+            logger.debug("api icon helper skipped: %s", exc)
+        return original(url, data=data, json=json, **kwargs)
+
+    post._premium_icons = True  # type: ignore[attr-defined]
+    requests.post = post
+    logger.info("Premium icons for raw Bot-API buttons: enabled")

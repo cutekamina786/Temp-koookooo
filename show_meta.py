@@ -411,3 +411,63 @@ def english_only_genres(text: str) -> str:
     parts = [p.strip() for p in (text or "").split(",")]
     kept = [p for p in genres_to_english(parts) if p and is_latin_text(p)]
     return ", ".join(kept)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# title translation fallback (used only when KukuFM gives just ONE of the two titles)
+# ─────────────────────────────────────────────────────────────────────────────
+
+LANG_CODES = {
+    "tamil": "ta", "hindi": "hi", "telugu": "te", "malayalam": "ml", "kannada": "kn",
+    "bengali": "bn", "marathi": "mr", "gujarati": "gu", "english": "en",
+}
+_TR_CACHE: Dict[Tuple[str, str, str], str] = {}
+
+
+def translate_text(text: str, target: str, source: str = "auto") -> str:
+    """Translate a short title with the public Google endpoint. '' on any problem
+    (no network, blocked, bad answer) - the caller then simply shows what it has."""
+    text = (text or "").strip()
+    if not text or not target:
+        return ""
+    key = (text, source, target)
+    if key in _TR_CACHE:
+        return _TR_CACHE[key]
+    out = ""
+    try:
+        import requests
+        r = requests.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": source, "tl": target, "dt": "t", "q": text},
+            headers={"User-Agent": "Mozilla/5.0"}, timeout=(3, 5),
+        )
+        if r.ok:
+            data = r.json()
+            out = "".join(seg[0] for seg in (data[0] or []) if seg and seg[0]).strip()
+    except Exception:
+        out = ""
+    if out:
+        _TR_CACHE[key] = out
+    return out
+
+
+def english_title_from_local(local: str, lang_name: str) -> str:
+    """Tamil / Hindi / ... title -> English title ('' when not possible)."""
+    code = LANG_CODES.get((lang_name or "").lower(), "auto")
+    out = translate_text(local, "en", code)
+    out = re.sub(r"\s+", " ", out).strip()
+    if out and is_latin_text(out) and out.casefold() != (local or "").casefold():
+        return out
+    return ""
+
+
+def local_title_from_english(en: str, lang_name: str) -> str:
+    """English title -> title in the show's own language ('' when not possible)."""
+    code = LANG_CODES.get((lang_name or "").lower())
+    if not code or code == "en":
+        return ""
+    out = translate_text(en, code, "en")
+    out = re.sub(r"\s+", " ", out).strip()
+    if out and has_non_latin(out) and out.casefold() != (en or "").casefold():
+        return out
+    return ""
