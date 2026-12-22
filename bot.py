@@ -111,6 +111,7 @@ from helpers import (
 )
 from emojis import Emojis
 import rich_card
+import token_expiry
 from cache_db import get_cached_file, save_cached_file, delete_cached_file
 from keep_alive import keep_alive
 import premium_emoji
@@ -3062,6 +3063,7 @@ async def cmd_cancel(_, msg: Message):
     uid = msg.from_user.id
     had_state = USER_STATE.pop(uid, None) is not None
     SEARCH_RESULTS_CACHE.pop(uid, None)
+    _forget_last_show(uid)
     was_downloading = uid in ACTIVE_DOWNLOAD_RUNNING
     ACTIVE_DOWNLOAD_CANCEL.add(uid)
     if was_downloading:
@@ -3233,6 +3235,12 @@ def _show_card_table_rows(kuku: KuKuFM, mode: str) -> list:
     genres_str = kuku.get_genres() if hasattr(kuku, "get_genres") else ""
     rows.append(("🎭 Genres", str(genres_str or "General")))
     rows.append(("🎬 Episodes", str(kuku.get_total_episodes())))
+    plays_txt = kuku.get_plays_text() if hasattr(kuku, "get_plays_text") else ""
+    if plays_txt:
+        rows.append(("▶️ Plays", plays_txt))
+    rating_txt = kuku.get_rating_text() if hasattr(kuku, "get_rating_text") else ""
+    if rating_txt:
+        rows.append(("⭐ Rating", rating_txt))
     rows.append(("✨ Mode", mode.upper()))
     return rows
 
@@ -3243,17 +3251,25 @@ _CARD_HINT_HTML = (
 )
 
 
+def _card_title(kuku: KuKuFM) -> str:
+    """'English title | local-language title' (falls back to the normal title)."""
+    try:
+        return kuku.get_display_title() or kuku.get_title()
+    except Exception:
+        return kuku.get_title()
+
+
 def format_show_card_rich(kuku: KuKuFM, mode: str) -> str:
     """Story card as Rich HTML for sendRichMessage: title + NATIVE Telegram table + hint.
     (The cover image block is added by rich_card from the cover URL.)"""
-    title_html = f"{Emojis.HTML_BOOK} <b>{rich_card.esc(kuku.get_title())}</b>"
+    title_html = f"{Emojis.HTML_BOOK} <b>{rich_card.esc(_card_title(kuku))}</b>"
     return rich_card.build_card_html(title_html, _show_card_table_rows(kuku, mode), _CARD_HINT_HTML)
 
 
 def format_show_card_html(kuku: KuKuFM, mode: str, uid: int = 0, state: Optional[dict] = None) -> str:
     """Plain classic-HTML card (label: value lines, NO ascii table). Only used when a native
     Rich Message can not be used: old cards that are still on screen, or Bot API < 10.1."""
-    lines = [f"{Emojis.HTML_BOOK} <b>{_html_esc(str(kuku.get_title())[:120])}</b>", ""]
+    lines = [f"{Emojis.HTML_BOOK} <b>{_html_esc(str(_card_title(kuku))[:160])}</b>", ""]
     for label, value in _show_card_table_rows(kuku, mode):
         lines.append(f"{label}: <b>{_html_esc(str(value)[:70])}</b>")
     lines.append("")
@@ -3268,6 +3284,10 @@ async def _load_kuku_full(slug: str, lang: str) -> KuKuFM:
         await asyncio.to_thread(kuku.ensure_metadata)
     except Exception as e:  # never block a card because of optional metadata
         log.debug(f"ensure_metadata skipped for {slug}: {e}")
+    try:                    # plays / rating / English title + genres / local title
+        await asyncio.to_thread(kuku.ensure_extra_meta)
+    except Exception as e:
+        log.debug(f"ensure_extra_meta skipped for {slug}: {e}")
     return kuku
 
 
@@ -4393,6 +4413,48 @@ def _looks_like_range(text: str) -> bool:
     return bool(t) and (t.lower() == "all" or bool(re.fullmatch(r"[\d\s,\-–—]+", t) and re.search(r"\d", t)))
 
 
+_PENDING_INPUT_KEYS = (
+    "admin_step", "awaiting_kuku_token", "awaiting_start_photo", "awaiting_meta",
+    "awaiting_search_query", "awaiting_fix_range", "cmk_wizard", "start_btn_wizard",
+)
+
+
+def _forget_last_show(uid: int) -> None:
+    """Drop the remembered story so later numbers are not read as an episode range of it."""
+    try:
+        db_set_setting(f"last_show_{int(uid)}", "")
+    except Exception as e:
+        log.debug(f"forget_last_show failed: {e}")
+
+
+# /cancel has its own handler; /fix needs the story that is open right now.
+_NO_AUTOCANCEL_CMDS = {"cancel", "fix"}
+
+
+@app.on_message(filters.private & filters.text & filters.regex(r"^/"), group=-4)
+async def _auto_cancel_on_new_command(_, msg: Message):
+    """Any other command = the user moved on: the open story / pending question is cancelled
+    automatically (same as /cancel), so the next numbers / IDs are not mixed up with it."""
+    try:
+        uid = msg.from_user.id if msg.from_user else 0
+        text = (msg.text or "").strip()
+        if uid and text:
+            cmd = text.split()[0][1:].split("@")[0].lower()
+            st = USER_STATE.get(uid)
+            if cmd and cmd not in _NO_AUTOCANCEL_CMDS and st:
+                # the custom-keyboard / start-button wizards take a /command as their answer
+                if not (isinstance(st, dict) and ("cmk_wizard" in st or "start_btn_wizard" in st)):
+                    had_pending = isinstance(st, dict) and any(k in st for k in _PENDING_INPUT_KEYS)
+                    USER_STATE.pop(uid, None)
+                    SEARCH_RESULTS_CACHE.pop(uid, None)
+                    _forget_last_show(uid)
+                    if had_pending:
+                        await msg.reply_text(f"{Emojis.CROSS} Previous pending input was cancelled.")
+    except Exception as e:
+        log.debug(f"auto-cancel skipped: {e}")
+    msg.continue_propagation()
+
+
 async def _recover_last_show(uid: int) -> Optional[dict]:
     """Rebuild the lost session state from the last story card of this user (None if impossible)."""
     try:
@@ -4414,7 +4476,7 @@ async def _recover_last_show(uid: int) -> Optional[dict]:
     "start", "help", "cancel", "dl", "fix", "whoami", "stats", "adduser",
     "removeuser", "users", "broadcast", "admin", "addadmin", "removeadmin",
     "admins", "addsub", "removesub", "subinfo", "subs", "mysub", "search", "s", "lang",
-    "premium", "trial", "trialinfo", "settrial", "resettrial", "setpremium", "addpremium", "setstartnormal", "setstartpremium", "setphotonormal", "setphotopremium", "custom_message_keyboard", "cmk", "preset_premium_6", "setprem6", "addbtn", "addstartbtn", "clearbtn", "clearstartbtn", "shortcut", "shortcuts", "setshortcut", "delshortcut", "metadata", "set_save", "set_artist", "setartist", "remove_artist", "set_thumb", "remove_thumb", "set_caption", "remove_caption", "set_kuku_referral_token", "view_kuku_fm_referral_token"
+    "premium", "trial", "trialinfo", "settrial", "resettrial", "setpremium", "addpremium", "setstartnormal", "setstartpremium", "setphotonormal", "setphotopremium", "custom_message_keyboard", "cmk", "preset_premium_6", "setprem6", "addbtn", "addstartbtn", "clearbtn", "clearstartbtn", "shortcut", "shortcuts", "setshortcut", "delshortcut", "metadata", "set_save", "set_artist", "setartist", "remove_artist", "set_thumb", "remove_thumb", "set_caption", "remove_caption", "set_kuku_referral_token", "view_kuku_fm_referral_token", "remindexpiry", "id"
 ]))
 async def handle_text_messages(client: Client, msg: Message):
     text = (msg.text or "").strip()
@@ -4615,13 +4677,6 @@ async def handle_text_messages(client: Client, msg: Message):
             elif action == "removesub":
                 state["target_user_id"] = target_uid_val
                 state["admin_step"] = "removesub_ask_days"
-            elif action == "trial":
-                state["target_user_id"] = target_uid_val
-                state["admin_step"] = "trial_ask_minutes"
-                return await msg.reply_text(
-                    f"{Emojis.CHECK} User ID selected: `{target_uid_val}`\n\n"
-                    f"👉 **Step 2:** Now send how many **minutes** for the trial (e.g. `10`, `30`, `60`):"
-                )
                 sub = db_get_subscription(target_uid_val)
                 curr_info = f"Current expiry: `{sub['expiry_date']}` ({sub['remaining_days']}d left)" if sub else "No active subscription"
                 return await msg.reply_text(
@@ -4629,6 +4684,13 @@ async def handle_text_messages(client: Client, msg: Message):
                     f"👉 **How many days to deduct?**\n"
                     f"• Send `all` or `0` to completely remove subscription\n"
                     f"• Or send number of days to deduct (e.g. `7`)"
+                )
+            elif action == "trial":
+                state["target_user_id"] = target_uid_val
+                state["admin_step"] = "trial_ask_minutes"
+                return await msg.reply_text(
+                    f"{Emojis.CHECK} User ID selected: `{target_uid_val}`\n\n"
+                    f"👉 **Step 2:** Now send how many **minutes** for the trial (e.g. `10`, `30`, `60`):"
                 )
 
             elif action == "subinfo":
@@ -4786,7 +4848,7 @@ async def handle_text_messages(client: Client, msg: Message):
         saved = _save_kuku_token_value(text.lstrip(">").strip())
         return await msg.reply_text(
             f"{Emojis.CHECK} **KuKuFM Referral / Refresh Token Updated!**\n\n"
-            f"🔑 **Active Token:** `{saved}`"
+            f"🔑 **Active Token:** `{saved}`" + _token_expiry_footer(saved)
         )
 
     if state and state.get("awaiting_start_photo"):
@@ -4851,6 +4913,8 @@ async def handle_text_messages(client: Client, msg: Message):
     if not state or "kuku" not in state:
         if not _looks_like_range(text):
             return                                   # normal chat text: nothing to do
+        if state and any(k in state for k in _PENDING_INPUT_KEYS):
+            return                                   # another prompt is open: a number is NOT an episode range
         state = await _recover_last_show(uid)        # bot restarted / session lost -> restore the story
         if not state:
             return await msg.reply_text(
@@ -4891,13 +4955,142 @@ def _get_current_kuku_token_value() -> str:
 
 
 def _save_kuku_token_value(tok: str) -> str:
-    clean = (tok or "").strip()
+    clean = token_expiry.clean_token(tok)
+    try:
+        token_expiry.record_token_set(clean)      # remember WHEN it was set (before it is overwritten)
+    except Exception as e:
+        log.debug(f"record_token_set failed: {e}")
     config.KUKU_REFRESH_TOKEN = clean
     try:
         db_set_setting("kuku_refresh_token", clean)
     except Exception:
         pass
     return clean
+
+
+def _token_expiry_footer(token: str) -> str:
+    """Two extra lines (expiry in IST + time left) for the 'token updated' replies."""
+    try:
+        info = token_expiry.get_expiry_info(token)
+        if not info:
+            return ""
+        src = "token `exp`" if info["source"] == "token" else "set time + 15 days"
+        return (
+            f"\n\n⏳ **Expires:** `{token_expiry.fmt_ist(info['exp'])}`\n"
+            f"⌛ **Remaining:** `{token_expiry.fmt_remaining(info['remaining'])}` _(from {src})_\n"
+            f"🔔 I will remind you here 24 hours before it expires."
+        )
+    except Exception:
+        return ""
+
+
+def _build_token_status_text(info: dict) -> str:
+    src = ("Read from the token itself (`exp` field)" if info["source"] == "token"
+           else "Calculated: time the token was set + 15 days (token has no `exp`)")
+    remind_at = info["exp"] - token_expiry.REMIND_BEFORE_SECONDS
+    if info["expired"]:
+        state_line = "🔴 **Status:** EXPIRED — please set a new token with `/set_kuku_referral_token`."
+    elif info["remaining"] <= token_expiry.REMIND_BEFORE_SECONDS:
+        state_line = "🟠 **Status:** Expiring within 24 hours!"
+    else:
+        state_line = "🟢 **Status:** Active"
+    set_line = (f"🕒 **Token set at:** `{token_expiry.fmt_ist(info['set_at'])}`\n" if info.get("set_at") else "")
+    if info["expired"] or info["remaining"] <= token_expiry.REMIND_BEFORE_SECONDS:
+        remind_line = ("🔔 **24h reminder:** already sent / due now"
+                       if token_expiry.reminder_already_sent(info["exp"]) or info["remaining"] <= token_expiry.REMIND_BEFORE_SECONDS
+                       else "")
+    else:
+        remind_line = f"🔔 **Auto reminder at:** `{token_expiry.fmt_ist(remind_at)}` (24 hours before expiry)"
+    return (
+        "🔑 **KuKuFM Token — Expiry Status**\n\n"
+        f"🔐 **Current token:**\n`{info['token']}`\n\n"
+        f"{state_line}\n"
+        f"📅 **Now (IST):** `{token_expiry.now_ist_str()}`\n"
+        f"{set_line}"
+        f"⏳ **Expires on:** `{token_expiry.fmt_ist(info['exp'])}`\n"
+        f"⌛ **Time left:** `{token_expiry.fmt_remaining(info['remaining'])}`\n"
+        f"🧮 **Source:** {src}\n"
+        f"{remind_line}\n\n"
+        "ℹ️ I will also message you here automatically when only 24 hours are left. "
+        "Update the token with `/set_kuku_referral_token`."
+    )
+
+
+@app.on_message(filters.command("remindexpiry") & filters.private)
+@owner_only
+async def cmd_remindexpiry(_, msg: Message):
+    info = await asyncio.to_thread(token_expiry.get_expiry_info)
+    if not info:
+        return await msg.reply_text(
+            f"{Emojis.CROSS} No KuKuFM token is set yet.\n"
+            "Set one with `/set_kuku_referral_token <token>` and I will track its expiry."
+        )
+    await msg.reply_text(_build_token_status_text(info))
+
+
+async def _check_kuku_token_expiry_once() -> None:
+    owner_id = int(config.OWNER_ID or 0)
+    if not owner_id:
+        return
+    info = await asyncio.to_thread(token_expiry.get_expiry_info)
+    if not info:
+        return
+    exp, remaining = info["exp"], info["remaining"]
+
+    if remaining <= 0:
+        if token_expiry.expired_notice_already_sent(exp):
+            return
+        await app.send_message(
+            owner_id,
+            "🔴 **KuKuFM token has EXPIRED!**\n\n"
+            f"🔐 **Expired token:**\n`{info['token']}`\n\n"
+            f"📅 **It expired on:** `{token_expiry.fmt_ist(exp)}`\n\n"
+            "Please set a fresh one using `/set_kuku_referral_token`. Thanks, Owner 😘",
+        )
+        token_expiry.mark_expired_notice_sent(exp)
+        return
+
+    if remaining <= token_expiry.REMIND_BEFORE_SECONDS and not token_expiry.reminder_already_sent(exp):
+        await app.send_message(
+            owner_id,
+            "⏰ **KuKuFM Token Expiry Reminder**\n\n"
+            "Here is the old token and it will expire in the next 24 hours.\n\n"
+            f"🔐 **Token:**\n`{info['token']}`\n\n"
+            f"⏳ **Expires on:** `{token_expiry.fmt_ist(exp)}`\n"
+            f"⌛ **Remaining:** `{token_expiry.fmt_remaining(remaining)}`\n"
+            f"📅 **Now (IST):** `{token_expiry.now_ist_str()}`\n\n"
+            "You can update it using `/set_kuku_referral_token`. Thanks, Owner 😘",
+        )
+        token_expiry.mark_reminder_sent(exp)
+
+
+async def _kuku_token_expiry_watcher() -> None:
+    """Background loop: checks the token expiry every minute, DMs the owner 24h before."""
+    await asyncio.sleep(15)
+    while True:
+        try:
+            await _check_kuku_token_expiry_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning(f"Token expiry check failed: {e}")
+        await asyncio.sleep(60)
+
+
+_BG_TASKS: list = []
+
+
+@app.on_message(filters.command("id") & filters.private)
+async def cmd_id(_, msg: Message):
+    """Everybody (normal + premium users) can see their own Telegram user ID."""
+    user = msg.from_user
+    if not user:
+        return
+    await msg.reply_text(
+        "🆔 **Your Telegram User ID**\n\n"
+        f"`{user.id}`\n\n"
+        "👆 Tap the number to copy it."
+    )
 
 
 @app.on_message(filters.command("set_kuku_referral_token") & filters.private)
@@ -4916,7 +5109,7 @@ async def cmd_set_kuku_referral_token(_, msg: Message):
     saved = _save_kuku_token_value(token_arg)
     await msg.reply_text(
         f"{Emojis.CHECK} **KuKuFM Referral / Refresh Token Updated!**\n\n"
-        f"🔑 **Active Token:** `{saved}`"
+        f"🔑 **Active Token:** `{saved}`" + _token_expiry_footer(saved)
     )
 
 
@@ -5149,6 +5342,7 @@ def build_admin_panel_text(user_id: int) -> str:
         "• `/remove_caption` — Reset audio caption to default (Episode Title)\n"
         "• `/cancel` — Cancel current action or stop active download\n"
         "• `/help` — Show download guide & usage help\n"
+        "• `/id` — Show your Telegram user ID (tap to copy)\n"
         "• `/whoami` — Show your account, ID, role & subscription status\n\n"
         "🛠️ **Admin Commands (Line by Line with Usage):**\n"
         "• `/admin` — Open this Admin Dashboard panel\n"
@@ -5173,6 +5367,7 @@ def build_admin_panel_text(user_id: int) -> str:
         "• `/delshortcut <name>` — Delete a shortcut\n"
         "• `/set_kuku_referral_token <token>` — Update KuKuFM refresh token\n"
         "• `/view_kuku_fm_referral_token` — View current KuKuFM refresh token\n"
+        "• `/remindexpiry` — **(Owner only)** Token expiry status + auto reminder 24h before\n"
         + owner_section
     )
 
@@ -5198,7 +5393,7 @@ async def _guard_normal_user_messages(_, msg: Message):
     if text:
         first_token = text.split()[0].lower()
         cmd = first_token.split("@")[0] if first_token.startswith("/") else ""
-        if cmd == "/start":
+        if cmd in ("/start", "/id"):
             msg.continue_propagation()
             return
 
@@ -6070,6 +6265,7 @@ async def main():
         log.info(f"Owner: {config.OWNER_ID}")
         log.info(f"Authorized users: {len(config.AUTH_USERS)}")
         log.info(f"Default Language: {config.KUKU_LANG}")
+        _BG_TASKS.append(asyncio.create_task(_kuku_token_expiry_watcher()))
         await idle()
 
 

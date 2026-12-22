@@ -14,6 +14,10 @@ from config import config
 from helpers import sanitize_filename
 import ffmpeg_setup
 from urllib.parse import urljoin, urlparse
+from show_meta import (
+    extract_stats, title_candidates, split_titles, combine_title, genres_to_english,
+    english_only_genres, is_latin_text, has_non_latin, format_plays, format_rating,
+)
 
 log = logging.getLogger("downloader")
 
@@ -127,6 +131,16 @@ def _extract_show_genres(channel: Dict[str, Any], root_data: Optional[Dict[str, 
                 if item.lower() not in {x.lower() for x in extracted}:
                     extracted.append(item)
         elif isinstance(raw, dict):
+            # prefer an English label when the API ships one (english name / slug)
+            for _ek in ("english_name", "name_en", "title_en", "english_title", "en_name"):
+                _ev = raw.get(_ek)
+                if isinstance(_ev, str) and _ev.strip() and is_latin_text(_ev):
+                    _add_label(_ev.strip())
+                    return
+            _sv = raw.get("slug")
+            if isinstance(_sv, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9 _\-]{1,40}", _sv.strip()):
+                _add_label(_sv.strip().replace("-", " ").replace("_", " ").title())
+                return
             val = (
                 raw.get("title")
                 or raw.get("name")
@@ -146,16 +160,16 @@ def _extract_show_genres(channel: Dict[str, Any], root_data: Optional[Dict[str, 
         if key in ch and ch.get(key):
             _add_label(ch.get(key))
             if extracted:
-                return ", ".join(extracted[:3])
+                return ", ".join(genres_to_english(extracted)[:3])
 
     # Priority 2: category fields on the show/channel object
     for key in ("category", "categories", "primary_category", "category_name", "category_title"):
         if key in ch and ch.get(key):
             _add_label(ch.get(key))
             if extracted:
-                return ", ".join(extracted[:3])
+                return ", ".join(genres_to_english(extracted)[:3])
 
-    return ", ".join(extracted[:3])
+    return ", ".join(genres_to_english(extracted)[:3])
 
 def _extract_cover_url(channel: Dict[str, Any]) -> str:
     for k in (
@@ -322,6 +336,11 @@ def get_effective_kuku_refresh_token() -> str:
 def set_effective_kuku_refresh_token(new_token: str) -> str:
     tok = (new_token or "").strip()
     config.KUKU_REFRESH_TOKEN = tok
+    try:
+        from token_expiry import record_token_set
+        record_token_set(tok)          # remember when this token was set (expiry reminder)
+    except Exception:
+        pass
     try:
         from admin_db import set_setting
         set_setting("kuku_refresh_token", tok)
@@ -739,6 +758,12 @@ class KuKuFM:
         self.description: str = ""
         self.cover_url: str = ""
         self.total_episodes: int = 0
+        self.plays: int = 0
+        self.rating: float = 0.0
+        self.rating_count: int = 0
+        self.title_en: str = ""
+        self.title_local: str = ""
+        self._extra_checked: bool = False
         self._episode_cache: Dict[int, Dict[str, Any]] = {}
         self._fetched_pages: set = set()
         self._lock = threading.Lock()
@@ -777,6 +802,143 @@ class KuKuFM:
         except Exception:
             return False
 
+    def _slug_title(self) -> str:
+        try:
+            from urllib.parse import unquote as _unq
+            if "%" in self.slug or has_non_latin(self.slug):
+                return _unq(self.slug).replace("-", " ").strip()
+        except Exception:
+            pass
+        return ""
+
+    def _apply_extra_meta(self, node: Any, root: Any = None) -> None:
+        """Fill plays / rating / English + local title from a show dict (only empty fields)."""
+        try:
+            if isinstance(node, dict):
+                if not (self.plays and self.rating):
+                    st = extract_stats(node, root if isinstance(root, dict) else None)
+                    if not self.plays and st["plays"]:
+                        self.plays = int(st["plays"])
+                    if not self.rating and st["rating"]:
+                        self.rating = float(st["rating"])
+                    if not self.rating_count and st["rating_count"]:
+                        self.rating_count = int(st["rating_count"])
+                en, local = split_titles(title_candidates(node), self._slug_title())
+                if en and not self.title_en:
+                    self.title_en = en
+                if local and not self.title_local:
+                    self.title_local = local
+        except Exception as e:
+            log.debug(f"_apply_extra_meta skipped: {e}")
+
+    def _fetch_channel_variant(self, lang: str) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+        """Channel API answer for ONE language (headers + query) -> (channel, root) or None."""
+        hdrs = {"preferred-lang": lang}
+        if lang in LANG_ACCEPT_HEADERS:
+            hdrs["accept-language"] = LANG_ACCEPT_HEADERS[lang]
+        cks = {"preferred_lang": lang, "lang": lang}
+        for ident in [x for x in (self.show_id, self.slug) if x]:
+            for ver in ("v2.3", "v2.4"):
+                try:
+                    r = self.session.get(
+                        f"https://kukufm.com/api/{ver}/channels/{ident}/?lang={lang}&preferred_lang={lang}",
+                        headers=hdrs, cookies=cks, timeout=8)
+                    if not r.ok:
+                        continue
+                    data = r.json()
+                    if not isinstance(data, dict):
+                        continue
+                    ch = data.get("channel") or data.get("show") or data.get("data") or data
+                    if isinstance(ch, dict) and isinstance(ch.get("channel"), dict):
+                        ch = ch["channel"]
+                    if isinstance(ch, dict) and ch:
+                        return ch, data
+                except Exception:
+                    continue
+        return None
+
+    def ensure_extra_meta(self) -> None:
+        """Plays / rating, English title + genres, local-language title. Safe to call many times,
+        never raises; costs extra requests ONLY for the fields that are still missing."""
+        if self._extra_checked:
+            return
+        self._extra_checked = True
+        try:
+            lang_now = self.preferred_lang if self.preferred_lang not in ("all", "any", "") else ""
+            show_lang = normalize_lang_name(self.language or "") or lang_now
+            genres_bad = bool((self.genres or "").strip()) and any(
+                has_non_latin(g) for g in (self.genres or "").split(","))
+            need_en = (not self.title_en) or genres_bad or not self.get_genres()
+            need_local = (not self.title_local) and bool(show_lang) and show_lang != "english"
+
+            jobs = []
+            if need_en and lang_now != "english":
+                jobs.append("english")
+            if need_local and show_lang and show_lang not in jobs and show_lang != lang_now:
+                jobs.append(show_lang)
+            if jobs:
+                with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
+                    results = list(ex.map(self._fetch_channel_variant, jobs))
+                for lang_job, res in zip(jobs, results):
+                    if not res:
+                        continue
+                    ch, root = res
+                    en, local = split_titles(title_candidates(ch), "")
+                    if lang_job == "english":
+                        if en and not self.title_en:
+                            self.title_en = en
+                        g = _extract_show_genres(ch, root)
+                        if g and is_latin_text(g.replace(",", " ")) and (genres_bad or not self.get_genres()):
+                            self.genres = g
+                    else:
+                        if local and not self.title_local:
+                            self.title_local = local
+                    self._apply_extra_meta(ch, root)
+
+            # plays / rating still missing -> search result of this show, then the public page
+            if not (self.plays and self.rating):
+                try:
+                    q = self.title_en or (self.title if not self._title_is_placeholder() else self.slug.replace("-", " "))
+                    for pass_lang in ([lang_now] if lang_now else []) + [None]:
+                        for show in self.session._query_search_endpoint(q, pass_lang):
+                            if str(show.get("slug") or "").lower() == self.slug.lower() \
+                                    or (self.show_id and str(show.get("id") or "") == str(self.show_id)):
+                                self._apply_extra_meta(show)
+                                break
+                        if self.plays and self.rating:
+                            break
+                except Exception:
+                    pass
+            if not (self.plays and self.rating) or (need_local and not self.title_local):
+                try:
+                    r = self.session.get(f"https://kukufm.com/show/{self.slug}",
+                                         headers={"accept": "text/html,application/xhtml+xml",
+                                                  "content-type": "text/html"}, timeout=10)
+                    if r.ok and r.text:
+                        m = re.search(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, flags=re.S)
+                        if m:
+                            page_json = json.loads(m.group(1))
+                            node = _find_node_by_slug(page_json, self.slug, self.show_id or "")
+                            if node:
+                                self._apply_extra_meta(node, page_json)
+                        if need_local and not self.title_local:
+                            mt = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', r.text) \
+                                or re.search(r'<title[^>]*>([^<]+)</title>', r.text)
+                            if mt:
+                                import html as _h
+                                for piece in re.split(r"\s*[|\u2013\u2014\u2022]\s*|\s+-\s+", _h.unescape(mt.group(1))):
+                                    piece = piece.strip()
+                                    if piece and has_non_latin(piece) and not is_latin_text(piece) and len(piece) <= 80:
+                                        self.title_local = piece
+                                        break
+                except Exception:
+                    pass
+            if not (self.plays and self.rating):
+                log.info(f"[meta] plays/rating not found for '{self.slug}' "
+                         f"(plays={self.plays}, rating={self.rating}, count={self.rating_count})")
+        except Exception as e:
+            log.debug(f"ensure_extra_meta skipped: {e}")
+
     def _load_show(self):
         if self.session.has_credentials and not self.session.access_token:
             self.session.refresh_access_token()
@@ -803,6 +965,7 @@ class KuKuFM:
             self.language = normalize_lang_name(raw_lang).title() if raw_lang else ""
             self.genres = _extract_show_genres(channel, data)
             self.description = channel.get("description") or ""
+            self._apply_extra_meta(channel, data)
             self.cover_url = _extract_cover_url(channel)
             self.total_episodes = int(
                 channel.get("n_episodes")
@@ -877,6 +1040,7 @@ class KuKuFM:
                     self.title = str(ch_obj.get("title"))
                 if not self.cover_url:
                     self.cover_url = _extract_cover_url(ch_obj)
+                self._apply_extra_meta(ch_obj, data)
                 if not self.author:
                     self.author = _extract_author(ch_obj, data)
                 if not self.language:
@@ -934,6 +1098,7 @@ class KuKuFM:
             self.author = _extract_author(node, root)
         if not self.cover_url:
             self.cover_url = _extract_cover_url(node)
+        self._apply_extra_meta(node, root)
         if not self.get_genres():
             self.genres = _extract_show_genres(node, root if isinstance(root, dict) else None)
         if not self.language:
@@ -1066,7 +1231,24 @@ class KuKuFM:
         return self.language
 
     def get_genres(self) -> str:
-        return getattr(self, "genres", "") or ""
+        """Genres in ENGLISH only (local-language words are translated or dropped)."""
+        return english_only_genres(getattr(self, "genres", "") or "")
+
+    def get_display_title(self) -> str:
+        """'English title | local-language title' for the story card."""
+        en = self.title_en
+        local = self.title_local
+        if not en and is_latin_text(self.title or "") and not self._title_is_placeholder():
+            en = self.title
+        if not local and has_non_latin(self.title or ""):
+            local = self.title
+        return combine_title(en, local, self.title)
+
+    def get_plays_text(self) -> str:
+        return format_plays(self.plays)
+
+    def get_rating_text(self) -> str:
+        return format_rating(self.rating, self.rating_count)
 
     def get_cover_url(self) -> str:
         return self.cover_url
