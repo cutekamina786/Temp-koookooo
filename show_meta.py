@@ -416,48 +416,246 @@ def english_only_genres(text: str) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 # title translation fallback (used only when KukuFM gives just ONE of the two titles)
 # ─────────────────────────────────────────────────────────────────────────────
+# Several free translators are tried one after another (cloud servers are often blocked or
+# rate-limited by a single one), results are cached in memory AND in the bot database, and when
+# every online translator fails a built-in offline transliteration still produces an English
+# (Latin script) title for Tamil / Hindi / Telugu / ... titles.
+
+import hashlib
+import logging
+import time
+from urllib.parse import quote
+
+_log = logging.getLogger("show_meta")
 
 LANG_CODES = {
     "tamil": "ta", "hindi": "hi", "telugu": "te", "malayalam": "ml", "kannada": "kn",
     "bengali": "bn", "marathi": "mr", "gujarati": "gu", "english": "en",
 }
 _TR_CACHE: Dict[Tuple[str, str, str], str] = {}
+_TR_DOWN_UNTIL = 0.0          # all providers failed recently -> do not make the next card wait again
+_UA = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"}
 
 
-def translate_text(text: str, target: str, source: str = "auto") -> str:
-    """Translate a short title with the public Google endpoint. '' on any problem
-    (no network, blocked, bad answer) - the caller then simply shows what it has."""
+def _db_cache_key(text: str, source: str, target: str) -> str:
+    return "titletr_%s_%s_%s" % (source, target, hashlib.md5(text.encode("utf-8")).hexdigest()[:20])
+
+
+def _db_cache_get(text: str, source: str, target: str) -> str:
+    try:
+        from admin_db import get_setting
+        return get_setting(_db_cache_key(text, source, target), "") or ""
+    except Exception:
+        return ""
+
+
+def _db_cache_set(text: str, source: str, target: str, value: str) -> None:
+    try:
+        from admin_db import set_setting
+        set_setting(_db_cache_key(text, source, target), value)
+    except Exception:
+        pass
+
+
+def _prov_google_gtx(requests, text, source, target):
+    r = requests.get("https://translate.googleapis.com/translate_a/single",
+                     params={"client": "gtx", "sl": source, "tl": target, "dt": "t", "q": text},
+                     headers=_UA, timeout=(3, 5))
+    if not r.ok:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    data = r.json()
+    return "".join(seg[0] for seg in (data[0] or []) if seg and seg[0])
+
+
+def _prov_google_dict(requests, text, source, target):
+    r = requests.get("https://clients5.google.com/translate_a/t",
+                     params={"client": "dict-chrome-ex", "sl": source, "tl": target, "q": text},
+                     headers=_UA, timeout=(3, 5))
+    if not r.ok:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    data = r.json()
+    if isinstance(data, dict):
+        return "".join(x.get("trans", "") for x in data.get("sentences", []) if isinstance(x, dict))
+    if isinstance(data, list) and data:
+        first = data[0]
+        return first if isinstance(first, str) else (first[0] if isinstance(first, list) and first else "")
+    return ""
+
+
+def _prov_mymemory(requests, text, source, target):
+    if source == "auto":
+        raise RuntimeError("needs a source language")
+    r = requests.get("https://api.mymemory.translated.net/get",
+                     params={"q": text, "langpair": f"{source}|{target}"}, headers=_UA, timeout=(3, 5))
+    if not r.ok:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    out = str((r.json().get("responseData") or {}).get("translatedText") or "")
+    if "MYMEMORY WARNING" in out.upper() or "INVALID" in out.upper()[:20]:
+        raise RuntimeError("quota / invalid")
+    return out
+
+
+def _prov_lingva(requests, text, source, target):
+    last = None
+    for host in ("https://lingva.ml", "https://lingva.thedaviddelta.com"):
+        try:
+            r = requests.get(f"{host}/api/v1/{source}/{target}/{quote(text, safe='')}",
+                             headers=_UA, timeout=(3, 5))
+            if r.ok:
+                out = str(r.json().get("translation") or "")
+                if out:
+                    return out
+            last = RuntimeError(f"HTTP {r.status_code}")
+        except Exception as exc:
+            last = exc
+    raise last or RuntimeError("no answer")
+
+
+_PROVIDERS = (("google", _prov_google_gtx), ("google-dict", _prov_google_dict),
+              ("mymemory", _prov_mymemory), ("lingva", _prov_lingva))
+
+
+def translate_text(text: str, target: str, source: str = "auto", accept=None) -> str:
+    """Translate a short title. '' when every provider failed. `accept(out)->bool` lets the caller
+    reject a useless answer (wrong script / unchanged) so the NEXT provider is tried instead."""
+    global _TR_DOWN_UNTIL
     text = (text or "").strip()
     if not text or not target:
         return ""
     key = (text, source, target)
     if key in _TR_CACHE:
         return _TR_CACHE[key]
-    out = ""
+    cached = _db_cache_get(text, source, target)
+    if cached and (accept is None or accept(cached)):
+        _TR_CACHE[key] = cached
+        return cached
+    if time.time() < _TR_DOWN_UNTIL:
+        return ""
     try:
         import requests
-        r = requests.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": source, "tl": target, "dt": "t", "q": text},
-            headers={"User-Agent": "Mozilla/5.0"}, timeout=(3, 5),
-        )
-        if r.ok:
-            data = r.json()
-            out = "".join(seg[0] for seg in (data[0] or []) if seg and seg[0]).strip()
     except Exception:
-        out = ""
-    if out:
-        _TR_CACHE[key] = out
-    return out
+        return ""
+    started = time.time()
+    errors = []
+    for name, fn in _PROVIDERS:
+        if time.time() - started > 12:
+            break
+        try:
+            out = re.sub(r"\s+", " ", (fn(requests, text, source, target) or "")).strip()
+            if out and (accept is None or accept(out)):
+                _TR_CACHE[key] = out
+                _db_cache_set(text, source, target, out)
+                _log.info("[title] translated via %s (%s->%s)", name, source, target)
+                return out
+            errors.append(f"{name}: unusable answer")
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+    _log.warning("[title] translation failed %s->%s for %r -> %s", source, target, text[:40], "; ".join(errors))
+    if all("unusable" not in e for e in errors):
+        _TR_DOWN_UNTIL = time.time() + 90         # network problem: skip for 90 s
+    return ""
+
+
+# ---- offline transliteration (Indic script -> Latin letters) -------------------------------------
+_BLOCKS = (0x0900, 0x0980, 0x0A80, 0x0B80, 0x0C00, 0x0C80, 0x0D00)   # Dev, Beng, Guj, Tamil, Tel, Kan, Mal
+_IND_VOWELS = {0x05: "a", 0x06: "a", 0x07: "i", 0x08: "i", 0x09: "u", 0x0A: "u", 0x0B: "ri", 0x0E: "e",
+               0x0F: "e", 0x10: "ai", 0x12: "o", 0x13: "o", 0x14: "au"}
+_IND_SIGNS = {0x3E: "a", 0x3F: "i", 0x40: "i", 0x41: "u", 0x42: "u", 0x43: "ri", 0x46: "e", 0x47: "e",
+              0x48: "ai", 0x4A: "o", 0x4B: "o", 0x4C: "au"}
+_IND_CONS = {0x15: "k", 0x16: "kh", 0x17: "g", 0x18: "gh", 0x19: "ng", 0x1A: "ch", 0x1B: "chh", 0x1C: "j",
+             0x1D: "jh", 0x1E: "ny", 0x1F: "t", 0x20: "th", 0x21: "d", 0x22: "dh", 0x23: "n", 0x24: "t",
+             0x25: "th", 0x26: "d", 0x27: "dh", 0x28: "n", 0x29: "n", 0x2A: "p", 0x2B: "ph", 0x2C: "b",
+             0x2D: "bh", 0x2E: "m", 0x2F: "y", 0x30: "r", 0x31: "r", 0x32: "l", 0x33: "l", 0x34: "zh",
+             0x35: "v", 0x36: "sh", 0x37: "sh", 0x38: "s", 0x39: "h"}
+_MAL_CHILLU = {0x0D7A: "n", 0x0D7B: "n", 0x0D7C: "r", 0x0D7D: "l", 0x0D7E: "l", 0x0D7F: "k"}
+_NORTH = (0x0900, 0x0980, 0x0A80)          # schwa at the end of a word is silent in these
+
+
+def _block_of(cp: int):
+    for base in _BLOCKS:
+        if base <= cp < base + 0x80:
+            return base
+    return None
+
+
+def indic_to_latin(text: str) -> str:
+    """'சொர்ணபுரி - ஒரு மர்ம தேசம்' -> 'Sornapuri - Oru Marma Desam' (rough, readable)."""
+    out: List[str] = []
+    chars = list(text or "")
+    n = len(chars)
+    i = 0
+    while i < n:
+        ch = chars[i]
+        cp = ord(ch)
+        base = _block_of(cp)
+        if base is None:
+            out.append(ch)
+            i += 1
+            continue
+        if cp in _MAL_CHILLU:
+            out.append(_MAL_CHILLU[cp])
+            i += 1
+            continue
+        rel = cp - base
+        if rel in _IND_VOWELS:
+            out.append(_IND_VOWELS[rel])
+            i += 1
+        elif rel in _IND_CONS:
+            syl = _IND_CONS[rel]
+            if base == 0x0B80 and rel == 0x1A:
+                syl = "s"                                 # Tamil ச is mostly read as 's'
+            elif base == 0x0B80 and rel == 0x24:
+                syl = "th"                                # Tamil த
+            nxt = chars[i + 1] if i + 1 < n else ""
+            nrel = (ord(nxt) - base) if nxt and _block_of(ord(nxt)) == base else -1
+            if nrel in _IND_SIGNS:
+                out.append(syl + _IND_SIGNS[nrel])
+                i += 2
+            elif nrel == 0x4D:                            # virama: no vowel
+                out.append(syl)
+                i += 2
+            else:
+                after = chars[i + 1] if i + 1 < n else ""
+                word_end = (not after) or (not _block_of(ord(after))) or ord(after) - (base or 0) in (0x02, 0x03)
+                prev_virama = i > 0 and _block_of(ord(chars[i - 1])) == base and ord(chars[i - 1]) - base == 0x4D
+                if word_end and base in _NORTH and not prev_virama:
+                    out.append(syl)                       # Hindi / Marathi / Bengali / Gujarati: silent final 'a'
+                else:
+                    out.append(syl + "a")
+                i += 1
+        elif rel == 0x02 or rel == 0x01:
+            out.append("m" if rel == 0x02 else "n")
+            i += 1
+        elif rel == 0x03:
+            out.append("h")
+            i += 1
+        elif 0x66 <= rel <= 0x6F:
+            out.append(str(rel - 0x66))
+            i += 1
+        else:
+            i += 1                                        # nukta, avagraha, stray signs ...
+    res = "".join(out)
+    res = re.sub(r"\s+", " ", res).strip()
+    return " ".join((w[:1].upper() + w[1:]) if w[:1].isalpha() else w for w in res.split(" "))
 
 
 def english_title_from_local(local: str, lang_name: str) -> str:
-    """Tamil / Hindi / ... title -> English title ('' when not possible)."""
+    """Tamil / Hindi / ... title -> English title (translation, else offline transliteration)."""
     code = LANG_CODES.get((lang_name or "").lower(), "auto")
-    out = translate_text(local, "en", code)
-    out = re.sub(r"\s+", " ", out).strip()
-    if out and is_latin_text(out) and out.casefold() != (local or "").casefold():
+
+    def _ok(o: str) -> bool:
+        return bool(o) and is_latin_text(o) and o.casefold() != (local or "").casefold()
+
+    out = translate_text(local, "en", code, accept=_ok)
+    if _ok(out):
         return out
+    try:
+        out = indic_to_latin(local)
+        if _ok(out):
+            _log.info("[title] used offline transliteration for %r", (local or "")[:40])
+            return out
+    except Exception:
+        pass
     return ""
 
 
@@ -466,8 +664,9 @@ def local_title_from_english(en: str, lang_name: str) -> str:
     code = LANG_CODES.get((lang_name or "").lower())
     if not code or code == "en":
         return ""
-    out = translate_text(en, code, "en")
-    out = re.sub(r"\s+", " ", out).strip()
-    if out and has_non_latin(out) and out.casefold() != (en or "").casefold():
-        return out
-    return ""
+
+    def _ok(o: str) -> bool:
+        return bool(o) and has_non_latin(o) and o.casefold() != (en or "").casefold()
+
+    out = translate_text(en, code, "en", accept=_ok)
+    return out if _ok(out) else ""

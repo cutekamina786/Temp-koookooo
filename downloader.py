@@ -949,7 +949,9 @@ class KuKuFM:
                             self.title_en = self.title
                             self.title_local = local_title_from_english(self.title, show_lang)
             except Exception as e:
-                log.debug(f"title translation skipped: {e}")
+                log.warning(f"[title] translation step failed: {e}")
+            log.info(f"[title] '{self.slug[:40]}' lang={show_lang or '-'} "
+                     f"en={self.title_en!r} local={self.title_local!r}")
             if not (self.plays and self.rating):
                 log.info(f"[meta] plays/rating not found for '{self.slug}' "
                          f"(plays={self.plays}, rating={self.rating}, count={self.rating_count})")
