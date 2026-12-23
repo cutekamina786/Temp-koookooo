@@ -85,6 +85,7 @@ import json
 import logging
 import re
 import time
+import html
 import threading
 from datetime import timezone
 from pathlib import Path
@@ -115,6 +116,7 @@ from emojis import Emojis
 import rich_card
 import token_expiry
 import pause_store
+import forcesub
 from cache_db import get_cached_file, save_cached_file, delete_cached_file
 from keep_alive import keep_alive
 import premium_emoji
@@ -2974,12 +2976,6 @@ async def cmd_help(_, msg: Message):
 
 @app.on_message(filters.command("whoami") & filters.private)
 async def cmd_whoami(_, msg: Message):
-    if not _has_full_bot_access(msg.from_user.id):
-        return await send_no_sub_notice(
-            msg.chat.id,
-            reply_to_message_id=msg.id,
-            user_id=msg.from_user.id if msg.from_user else msg.chat.id,
-        )
     user = msg.from_user
     uid = user.id
     full_name = " ".join(p for p in [getattr(user, "first_name", None), getattr(user, "last_name", None)] if p) or "Unknown"
@@ -3040,12 +3036,12 @@ async def cmd_whoami(_, msg: Message):
                 days_str = "Unlimited"
                 status_str = "Authorized"
             else:
-                access_str = "None"
-                plan_name_str = "Free / No Plan"
+                access_str = "Free User"
+                plan_name_str = "Free Plan (no premium)"
                 start_date_str = "—"
                 expiry_str = "—"
                 days_str = "0"
-                status_str = "Inactive"
+                status_str = "Free - no active premium plan"
 
     text = (
         "👤 𝚄𝚂𝙴𝚁 𝙸𝙽𝙵𝙾𝚁𝙼𝙰𝚃𝙸𝙾𝙽\n\n"
@@ -3181,9 +3177,6 @@ def _build_show_card_colored_rows(slug: str, mode: str, uid: int = 0, state: Opt
         [
             {"text": cov_text, "callback_data": f"show_tmeta:cover:{slug}", "style": cov_style},
             {"text": art_text, "callback_data": f"show_tmeta:artist:{slug}", "style": art_style},
-        ],
-        [
-            {"text": "⏸ Pause", "callback_data": "dl_pause_active", "style": "danger"},
         ],
         save_row,
         [
@@ -4630,7 +4623,8 @@ async def _recover_last_show(uid: int) -> Optional[dict]:
     "start", "help", "cancel", "dl", "fix", "whoami", "stats", "adduser",
     "removeuser", "users", "broadcast", "admin", "addadmin", "removeadmin",
     "admins", "addsub", "removesub", "subinfo", "subs", "mysub", "search", "s", "lang",
-    "premium", "trial", "trialinfo", "settrial", "resettrial", "setpremium", "addpremium", "setstartnormal", "setstartpremium", "setphotonormal", "setphotopremium", "custom_message_keyboard", "cmk", "preset_premium_6", "setprem6", "addbtn", "addstartbtn", "clearbtn", "clearstartbtn", "shortcut", "shortcuts", "setshortcut", "delshortcut", "metadata", "set_save", "set_artist", "setartist", "remove_artist", "set_thumb", "remove_thumb", "set_caption", "remove_caption", "set_kuku_referral_token", "view_kuku_fm_referral_token", "remindexpiry", "id", "resume"
+    "premium", "trial", "trialinfo", "settrial", "resettrial", "setpremium", "addpremium", "setstartnormal", "setstartpremium", "setphotonormal", "setphotopremium", "custom_message_keyboard", "cmk", "preset_premium_6", "setprem6", "addbtn", "addstartbtn", "clearbtn", "clearstartbtn", "shortcut", "shortcuts", "setshortcut", "delshortcut", "metadata", "set_save", "set_artist", "setartist", "remove_artist", "set_thumb", "remove_thumb", "set_caption", "remove_caption", "set_kuku_referral_token", "view_kuku_fm_referral_token", "remindexpiry", "id", "resume", "whoami",
+    "approval", "unapproval", "forcesub", "addfsub", "delfsub"
 ]))
 async def handle_text_messages(client: Client, msg: Message):
     text = (msg.text or "").strip()
@@ -5548,6 +5542,8 @@ def build_admin_panel_text(user_id: int) -> str:
         "• `/set_kuku_referral_token <token>` — Update KuKuFM refresh token\n"
         "• `/view_kuku_fm_referral_token` — View current KuKuFM refresh token\n"
         "• `/remindexpiry` — **(Owner only)** Token expiry status + auto reminder 24h before\n"
+        "• `/approval <user_id>` — Exempt a user from joining the required channels (`/unapproval <user_id>` removes it)\n"
+        "• `/forcesub` — **(Owner only)** Force-subscribe status & on/off  •  `/addfsub <chat_id> <title> [link]`  •  `/delfsub <chat_id>`\n"
         + owner_section
     )
 
@@ -5573,7 +5569,7 @@ async def _guard_normal_user_messages(_, msg: Message):
     if text:
         first_token = text.split()[0].lower()
         cmd = first_token.split("@")[0] if first_token.startswith("/") else ""
-        if cmd in ("/start", "/id"):
+        if cmd in ("/start", "/id", "/whoami"):
             msg.continue_propagation()
             return
 
@@ -5927,6 +5923,9 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
     """Runs one download batch. Registers the run so /cancel, the Cancel button and the Pause button
     can stop it immediately (ffmpeg is killed, a running upload is aborted)."""
     uid = msg.from_user.id
+    # Force subscribe: re-check the required channels right before EVERY download (no cache)
+    if not await forcesub.ensure_joined(app, uid, msg.chat.id, msg.from_user):
+        return
     ev = threading.Event()
     kuku.cancel_event = ev
     ACTIVE_DOWNLOAD_EVENTS.setdefault(uid, set()).add(ev)
@@ -6076,6 +6075,8 @@ async def _run_download_wizard_impl(msg: Message, kuku: KuKuFM, indices: list, m
     cancelled = False
     stop_pos = None                 # position (1-based) of the episode that was running when stopped
     done_list: list = []            # episodes sent successfully in THIS run
+    dl_time = 0.0                   # seconds spent downloading (for the final summary)
+    ul_time = 0.0                   # seconds spent uploading / sending
     ACTIVE_DOWNLOAD_CANCEL.discard(uid)
     ACTIVE_DOWNLOAD_PAUSE.discard(uid)
     ACTIVE_DOWNLOAD_RUNNING.add(uid)
@@ -6189,6 +6190,7 @@ async def _run_download_wizard_impl(msg: Message, kuku: KuKuFM, indices: list, m
                 cancelled = True
                 stop_pos = pos
                 break
+            _ul_t0 = time.time()
             try:
                 log.info(f"Sending ep {idx} directly from Telegram file_id cache...")
                 file_id = cached_entry["file_id"]
@@ -6212,6 +6214,7 @@ async def _run_download_wizard_impl(msg: Message, kuku: KuKuFM, indices: list, m
                         thumb=use_audio_thumb,
                         caption=_build_final_ep_caption(idx, ep_caption_label, ep_title),
                     )
+                ul_time += time.time() - _ul_t0
                 success += 1
                 done_list.append(idx)
                 if is_trial_only:
@@ -6259,6 +6262,7 @@ async def _run_download_wizard_impl(msg: Message, kuku: KuKuFM, indices: list, m
             except Exception:
                 pass
 
+        _dl_t0 = time.time()
         try:
             title, path = await asyncio.to_thread(
                 kuku.download_episode, idx, show_dir, cb, mode=mode, force_fresh=force_fresh
@@ -6284,6 +6288,8 @@ async def _run_download_wizard_impl(msg: Message, kuku: KuKuFM, indices: list, m
             await safe_edit(progress_msg, f"{Emojis.CROSS} Episode {idx} failed:\n`{e}`")
             failed += 1
             continue
+        finally:
+            dl_time += time.time() - _dl_t0
 
         if uid in ACTIVE_DOWNLOAD_CANCEL:              # finished just as the user pressed Cancel / Pause
             cancelled = True
@@ -6354,6 +6360,7 @@ async def _run_download_wizard_impl(msg: Message, kuku: KuKuFM, indices: list, m
             except Exception:
                 pass
 
+        _ul_t0 = time.time()
         try:
             duration_s = int(kuku._probe_duration(path) or (ep.get("duration_s") or 0))
             uploaded_msg = None
@@ -6413,6 +6420,7 @@ async def _run_download_wizard_impl(msg: Message, kuku: KuKuFM, indices: list, m
                     progress=upload_progress,
                 )
 
+            ul_time += time.time() - _ul_t0
             if uploaded_msg is None and uid in ACTIVE_DOWNLOAD_CANCEL:
                 raise DownloadCancelled()
 
@@ -6528,13 +6536,35 @@ async def _run_download_wizard_impl(msg: Message, kuku: KuKuFM, indices: list, m
         ACTIVE_DOWNLOAD_PAUSE.discard(uid)
         return await safe_edit(overall, text)
 
+    # The summary goes out as the LAST message (after every episode); the progress message at the
+    # top of the chat is removed.
+    _u = msg.from_user
+    _full = " ".join(p for p in [getattr(_u, "first_name", None), getattr(_u, "last_name", None)] if p).strip()
+    who = f"@{_u.username}" if getattr(_u, "username", None) else (_full or "User")
+    who = html.escape(who).replace("`", "'").replace("[", "(").replace("]", ")")
     summary = (
-        f"**{Emojis.CHECK} Batch complete**\n\n"
-        f"Success: **{success}**\n"
-        f"Failed: **{failed}**\n"
-        f"Time: **{human_time(elapsed)}**"
+        "✅ Ꭰᴏᴡɴʟᴏᴀᴅ Ꮯᴏᴍᴘʟᴇᴛᴇᴅ!\n\n"
+        f"📥 Ꭱᴇǫᴜᴇsᴛᴇᴅ : {len(indices)}\n"
+        f"✅ Ꮯᴏᴍᴘʟᴇᴛᴇᴅ : {success}\n"
+        f"❌ Ꮀᴀɪʟᴇᴅ : {failed}\n\n"
+        f"⏬ Ꭰᴏᴡɴʟᴏᴀᴅ Ꭲɪᴍᴇ : {human_time(dl_time)}\n"
+        f"⬆️ Ꮜᴘʟᴏᴀᴅ Ꭲɪᴍᴇ : {human_time(ul_time)}\n"
+        f"🕒 Ꭲᴏᴛᴀʟ Ꭲɪᴍᴇ : {human_time(elapsed)}\n\n"
+        f"👤 Ꮯᴏᴍᴘʟᴇᴛᴇᴅ Ꮀᴏʀ : {who}"
     )
-    await safe_edit(overall, summary)
+    try:
+        await app.send_message(msg.chat.id, summary)
+    except Exception as e:
+        log.warning(f"Could not send the summary message: {e}")
+        return await safe_edit(overall, summary)
+    try:
+        await overall.delete()
+    except Exception:
+        pass
+
+
+# Force subscribe (all users must join the required channels) + /approval
+forcesub.setup(app, is_owner, is_admin)
 
 
 async def main():
@@ -6573,6 +6603,7 @@ async def main():
         log.info(f"Authorized users: {len(config.AUTH_USERS)}")
         log.info(f"Default Language: {config.KUKU_LANG}")
         _BG_TASKS.append(asyncio.create_task(_kuku_token_expiry_watcher()))
+        forcesub.start_background(app)
         await idle()
 
 

@@ -61,6 +61,28 @@ class Config:
 
     LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
 
+    # ── Force Subscribe ─────────────────────────────────────────────────────
+    # True  = every user (free AND premium) must join ALL required channels to use the bot.
+    FORCE_SUB_ENABLED: bool = os.getenv("FORCE_SUB_ENABLED", "True").strip().lower() == "true"
+    # True = the owner never has to join.
+    FORCE_SUB_EXEMPT_OWNER: bool = os.getenv("FORCE_SUB_EXEMPT_OWNER", "True").strip().lower() == "true"
+    # Backup "who left?" check every N seconds (0 = off). Instant leave detection works anyway.
+    FORCE_SUB_SWEEP_SECONDS: int = int(os.getenv("FORCE_SUB_SWEEP_SECONDS", "60") or 0)
+    # Default channels (the owner can change the list any time with /addfsub, /delfsub).
+    # Env override: FORCE_SUB_CHANNELS='[{"title":"My Channel","link":"https://t.me/x","chat_id":"-100123..."}]'
+    # The bot must be ADMIN in every channel.
+    FORCE_SUB_CHANNELS = [
+        {"title": "📢 Team Nawaab", "link": "https://t.me/TeamNawaab", "chat_id": "-1003330631655"},
+        {"title": "✌️Team Cinderella", "link": "https://t.me/TeamCinderella", "chat_id": "-1003855447385"},
+    ]
+    try:
+        import json as _json
+        _fs_env = os.getenv("FORCE_SUB_CHANNELS", "").strip()
+        if _fs_env:
+            FORCE_SUB_CHANNELS = _json.loads(_fs_env)
+    except Exception:
+        pass
+
     @classmethod
     def ensure_dirs(cls):
         for attr, sub in (("DOWNLOAD_DIR", "downloads"), ("TEMP_DIR", "temp")):

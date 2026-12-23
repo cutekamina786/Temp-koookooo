@@ -52,14 +52,25 @@
 - Native table: **Author · Language · Genres (English only) · Episodes · Plays · Rating · Mode**.
   - **Plays** is shown like `261M`, **Rating** like `4.7 (52,751)`; if KuKuFM has no data the card shows `N/A`.
 - Premium (custom) emojis in the title, in the table rows and on every coloured button.
-- Coloured buttons: *All Episodes, Select Episodes, Audio / Video mode, Cover, Artist, Pause, Save this Story, Back*.
+- Coloured buttons: *All Episodes, Select Episodes, Audio / Video mode, Cover, Artist, Save this Story, Back*.
 
 ### Pause & Resume
-- A big red **⏸ Pause** button sits on the story card (before *Save this Story*) and next to **Cancel** on the progress message.
+- The **⏸ Pause** button sits next to **❌ Cancel** on the download progress message.
 - Tap it while a story is downloading → the download stops at once and the story is **saved** (no limit on how many stories a user can pause – also for admins and the owner).
 - Pausing the same story again only **updates** its saved entry – no duplicates.
-- `/resume` lists **all** your paused stories as buttons. Tap one → the story card opens (Audio / Video, Cover, Artist, **Pause**, **Remove from Resume List**) and the download continues from the next unfinished episode.
+- `/resume` lists **all** your paused stories as buttons. Tap one → the story card opens (Audio / Video, Cover, Artist, **Remove from Resume List**) and the download continues from the next unfinished episode.
 - Finished episodes disappear from the list automatically; a completed story is removed completely.
+
+### Force Subscribe (all users)
+- Every user – **free and premium** – must join **all required channels** before the bot works. The check runs on every message and button tap and **again right before every download**.
+- Personal single-use invite links (valid 24 h) are shown as coloured buttons plus a **🔄 TRY AGAIN** button.
+- If a user **leaves** a required channel, the bot sends him a **DM immediately** with a fresh join button (a periodic sweep is the backup).
+- The owner can add as many channels as he likes: `/addfsub`, `/delfsub`, `/forcesub on|off`.
+- `/approval <user_id>` (admin + owner) → that user **does not have to join** the channels (`/unapproval <user_id>` removes it).
+- The bot must be an **admin** in every required channel (with *Invite Users*).
+
+### Download summary
+When a download finishes the bot sends the summary as the **last message** (after all episodes): requested / completed / failed, download time, upload time, total time and who it was completed for (username, or the profile name).
 
 ### Users, plans and security
 - 💎 Premium subscriptions per language scope (`all`, `tamil`, `hindi` …), free **trial**, authorised users, admins and an owner.
@@ -107,7 +118,7 @@
 | `/set_caption <text>` / `/remove_caption` | Set / reset the caption template. |
 | `/set_save` (send or reply to a photo) | Custom image for saved stories. |
 | `/id` | Shows your Telegram user ID (works for everybody). |
-| `/whoami` | Your account, ID, role and subscription. |
+| `/whoami` | Your account, ID, role and plan – works for **free users too** (shows *Free Plan*). |
 | `/help` | Usage guide. |
 
 ---
@@ -134,6 +145,8 @@ Admins can use everything above plus:
 | `/addbtn [normal\|premium] <green\|blue\|red> <Text> \| <URL or /command>` | Add a `/start` button. |
 | `/clearbtn [normal\|premium\|all]` | Remove custom buttons / photos. |
 | `/shortcut`, `/setshortcut <name> <text>`, `/delshortcut <name>` | Manage text shortcuts. |
+| `/approval <user_id>` (or reply to the user) | Exempt a user (free or premium) from joining the required channels. |
+| `/unapproval <user_id>` | Remove that approval. |
 | `/set_kuku_referral_token <token>` | Set a new KuKuFM refresh token. |
 | `/view_kuku_fm_referral_token` | Show the active token. |
 
@@ -149,6 +162,9 @@ Admins can use everything above plus:
 | `/addadmin <id>` / `/removeadmin <id>` | Promote / demote an admin. |
 | `/admins` | List owner and admins. |
 | `/broadcast <message>` | Send a message to all users. |
+| `/forcesub [on\|off]` | Show / switch Force Subscribe and list the required channels. |
+| `/addfsub <chat_id> <title> [link]` | Add a required channel (bot must be admin there). |
+| `/delfsub <chat_id>` | Remove a required channel. |
 | `/remindexpiry` | **Token status** (token, expiry in IST, time left). The bot also DMs you automatically 24 hours before expiry. |
 
 ---
@@ -183,6 +199,10 @@ Admins can use everything above plus:
 | `MAX_CONCURRENT_DOWNLOADS` | – | `5` | Parallel downloads. |
 | `UPLOAD_CHUNK_SIZE` | – | `1048576` | Upload chunk size in bytes. |
 | `TIME_OFFSET_SECONDS` | – | `auto` | Clock offset fix for Telegram time errors. |
+| `FORCE_SUB_ENABLED` | – | `True` | Master switch for Force Subscribe (also `/forcesub on\|off`). |
+| `FORCE_SUB_CHANNELS` | – | 2 default channels | JSON list `[{"title":"..","link":"..","chat_id":"-100.."}]` used until the owner edits the list with `/addfsub`. |
+| `FORCE_SUB_EXEMPT_OWNER` | – | `True` | The owner never has to join. |
+| `FORCE_SUB_SWEEP_SECONDS` | – | `60` | Backup "who left?" check interval (0 = off). |
 | `PORT` | – | `8080` | Keep-alive web server port (Render / Heroku set it automatically). |
 | `LOG_LEVEL` | – | `INFO` | Log level. |
 | `DOWNLOAD_DIR`, `TEMP_DIR` | – | auto | Working folders. |
@@ -313,6 +333,7 @@ bash start.sh
 | Plays / Rating show `N/A` | KuKuFM does not publish them for that story. |
 | Titles show only one language | The translation services were unreachable; the logs show `[title] …` lines with the reason. |
 | `File name too long` | Update to the latest version (long Tamil / Hindi names are shortened safely). |
+| Everybody is asked to join but joining is not detected | The bot must be an **admin** in every required channel (add it as admin with *Invite Users*) and the `chat_id` must start with `-100`. Owner gets an alert DM when a channel cannot be checked. |
 | Data disappears after a redeploy | Set `MONGO_URL` (Render / Heroku have temporary disks). |
 | ffmpeg not found | Use the Docker deploy, or keep `imageio-ffmpeg` in `requirements.txt`. |
 
@@ -325,6 +346,7 @@ bot.py            – all Telegram handlers, story card, download wizard, pause 
 downloader.py     – KuKuFM API client, token handling, ffmpeg download (cancel-aware)
 show_meta.py      – plays / rating, English + local titles, English genres, translation helpers
 pause_store.py    – paused stories (per user, stored in the settings DB / MongoDB)
+forcesub.py       – Force Subscribe: join gate, leave DM, /approval, channel management
 token_expiry.py   – token expiry maths (IST), 24 h reminder bookkeeping
 rich_card.py      – Telegram Rich Message cards (native table, premium emoji)
 premium_emoji.py  – premium emoji + coloured button helpers
