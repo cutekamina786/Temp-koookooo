@@ -1,0 +1,20 @@
+{
+  "name": "KuKuFM Downloader Bot",
+  "description": "Telegram bot that searches and downloads KuKuFM / Kuku TV stories (audio & video) with pause / resume, subscriptions and an admin panel.",
+  "keywords": ["telegram", "bot", "kukufm", "downloader", "python"],
+  "stack": "container",
+  "formation": {
+    "worker": { "quantity": 1, "size": "basic" }
+  },
+  "env": {
+    "BOT_TOKEN": { "description": "Bot token from @BotFather", "required": true },
+    "API_ID": { "description": "Telegram API ID from my.telegram.org", "required": true },
+    "API_HASH": { "description": "Telegram API hash from my.telegram.org", "required": true },
+    "OWNER_ID": { "description": "Your numeric Telegram user ID (the bot owner)", "required": true },
+    "KUKU_REFRESH_TOKEN": { "description": "KuKuFM refresh token (can be changed later with /set_kuku_referral_token)", "required": true },
+    "MONGO_URL": { "description": "MongoDB connection string (recommended, keeps your data after restarts)", "required": false },
+    "AUTH_USERS": { "description": "Comma separated user IDs that may always use the bot", "required": false },
+    "KUKU_LANG": { "description": "Default language filter (all, tamil, hindi, ...)", "value": "all", "required": false },
+    "AUDIO_FORMAT": { "description": "m4a or mp3", "value": "m4a", "required": false }
+  }
+}

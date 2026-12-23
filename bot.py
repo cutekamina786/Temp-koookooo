@@ -85,6 +85,7 @@ import json
 import logging
 import re
 import time
+import threading
 from datetime import timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, List
@@ -95,7 +96,8 @@ from pyrogram.errors import FloodWait
 
 from config import config
 import ffmpeg_setup
-from downloader import KuKuFMSession, KuKuFM, SUPPORTED_LANGUAGES, extract_show_language, normalize_lang_name
+from downloader import (KuKuFMSession, KuKuFM, SUPPORTED_LANGUAGES, extract_show_language, normalize_lang_name,
+                        DownloadCancelled, activate_kuku_refresh_token)
 from helpers import (
     extract_kuku_url,
     is_kuku_link_text,
@@ -112,6 +114,7 @@ from helpers import (
 from emojis import Emojis
 import rich_card
 import token_expiry
+import pause_store
 from cache_db import get_cached_file, save_cached_file, delete_cached_file
 from keep_alive import keep_alive
 import premium_emoji
@@ -231,8 +234,9 @@ except Exception as _e:  # pragma: no cover
 USER_STATE: Dict[int, Dict[str, Any]] = {}
 ACTIVE_DOWNLOAD_CANCEL: set = set()
 ACTIVE_DOWNLOAD_RUNNING: set = set()
-ACTIVE_DOWNLOAD_CANCEL: set = set()
-ACTIVE_DOWNLOAD_RUNNING: set = set()
+ACTIVE_DOWNLOAD_PAUSE: set = set()                 # Pause pressed (a Pause is a Cancel that also saves progress)
+ACTIVE_DOWNLOAD_EVENTS: Dict[int, set] = {}        # uid -> threading.Events of the running downloads
+_ACTIVE_COUNT: Dict[int, int] = {}                 # uid -> number of running download wizards
 USER_LANG: Dict[int, str] = {}
 kuku_session = KuKuFMSession()
 
@@ -3062,14 +3066,28 @@ async def cmd_whoami(_, msg: Message):
     await msg.reply_text(text)
 
 
+def _request_stop(uid: int, pause: bool = False) -> bool:
+    """Cancel (or Pause) the running download(s) of this user RIGHT NOW: the flags stop the loop / the
+    upload, the events kill ffmpeg inside the download thread. True when something was running."""
+    running = uid in ACTIVE_DOWNLOAD_RUNNING
+    if pause and running:
+        ACTIVE_DOWNLOAD_PAUSE.add(uid)
+    ACTIVE_DOWNLOAD_CANCEL.add(uid)
+    for ev in list(ACTIVE_DOWNLOAD_EVENTS.get(uid, ())):
+        try:
+            ev.set()
+        except Exception:
+            pass
+    return running
+
+
 @app.on_message(filters.command("cancel") & filters.private)
 async def cmd_cancel(_, msg: Message):
     uid = msg.from_user.id
     had_state = USER_STATE.pop(uid, None) is not None
     SEARCH_RESULTS_CACHE.pop(uid, None)
     _forget_last_show(uid)
-    was_downloading = uid in ACTIVE_DOWNLOAD_RUNNING
-    ACTIVE_DOWNLOAD_CANCEL.add(uid)
+    was_downloading = _request_stop(uid)
     if was_downloading:
         await msg.reply_text(f"{Emojis.CROSS} Cancelling current download... Stopping episodes now.")
     elif had_state:
@@ -3144,6 +3162,12 @@ def _build_show_card_colored_rows(slug: str, mode: str, uid: int = 0, state: Opt
 
     save_text = "✅ Save Story" if saved_now else "💾 Save this Story"
     save_style = "success" if saved_now else "primary"
+    _st = state if isinstance(state, dict) else (USER_STATE.get(uid) or {})
+    resume_key = _st.get("resume_key") if isinstance(_st, dict) else None
+    if resume_key:        # story opened from /resume: "Save" is replaced by "Remove from the resume list"
+        save_row = [{"text": "🗑 Remove from Resume List", "callback_data": f"rsm_rm:{resume_key}", "style": "danger"}]
+    else:
+        save_row = [{"text": save_text, "callback_data": f"show_act:save:{slug}", "style": save_style}]
 
     return [
         [
@@ -3159,8 +3183,9 @@ def _build_show_card_colored_rows(slug: str, mode: str, uid: int = 0, state: Opt
             {"text": art_text, "callback_data": f"show_tmeta:artist:{slug}", "style": art_style},
         ],
         [
-            {"text": save_text, "callback_data": f"show_act:save:{slug}", "style": save_style},
+            {"text": "⏸ Pause", "callback_data": "dl_pause_active", "style": "danger"},
         ],
+        save_row,
         [
             {"text": "👈 Back", "callback_data": f"show_act:cancel:{slug}", "style": "danger"},
         ],
@@ -3177,7 +3202,8 @@ def get_mode_keyboard(slug: str, mode: str, uid: int = 0, state: Optional[dict] 
 
 def _build_download_cancel_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("❌ Cancel", callback_data="dl_cancel_active")]
+        [InlineKeyboardButton("⏸ Pause", callback_data="dl_pause_active"),
+         InlineKeyboardButton("❌ Cancel", callback_data="dl_cancel_active")]
     ])
 
 
@@ -3189,7 +3215,7 @@ def _send_or_edit_download_progress_sync(
 ) -> Optional[int]:
     import requests
     cancel_rows = [
-        [{"text": "❌ Cancel", "callback_data": "dl_cancel_active", "style": "danger"}]
+        [{"text": "⏸ Pause", "callback_data": "dl_pause_active", "style": "primary"}, {"text": "❌ Cancel", "callback_data": "dl_cancel_active", "style": "danger"}]
     ]
     if edit_message_id:
         url = f"https://api.telegram.org/bot{config.BOT_TOKEN}/editMessageText"
@@ -3240,11 +3266,9 @@ def _show_card_table_rows(kuku: KuKuFM, mode: str) -> list:
     rows.append(("🎭 Genres", str(genres_str or "General")))
     rows.append(("🎬 Episodes", str(kuku.get_total_episodes())))
     plays_txt = kuku.get_plays_text() if hasattr(kuku, "get_plays_text") else ""
-    if plays_txt:
-        rows.append(("▶️ Plays", plays_txt))
+    rows.append(("▶️ Plays", plays_txt or "N/A"))
     rating_txt = kuku.get_rating_text() if hasattr(kuku, "get_rating_text") else ""
-    if rating_txt:
-        rows.append(("⭐ Rating", rating_txt))
+    rows.append(("⭐ Rating", rating_txt or "N/A"))
     rows.append(("✨ Mode", mode.upper()))
     return rows
 
@@ -3454,7 +3478,7 @@ async def cb_show_action(client: Client, query: CallbackQuery):
     if act == "cancel":
         USER_STATE.pop(uid, None)
         SEARCH_RESULTS_CACHE.pop(uid, None)
-        ACTIVE_DOWNLOAD_CANCEL.add(uid)
+        _request_stop(uid)
         await query.answer("Cancelled!", show_alert=False)
         try:
             await query.message.delete()
@@ -3533,9 +3557,108 @@ async def cb_show_action(client: Client, query: CallbackQuery):
 @app.on_callback_query(filters.regex(r"^dl_cancel_active$"))
 async def cb_dl_cancel_active(_, query: CallbackQuery):
     uid = query.from_user.id
-    ACTIVE_DOWNLOAD_CANCEL.add(uid)
+    _request_stop(uid)
     USER_STATE.pop(uid, None)
     await query.answer("❌ Download cancelled! Stopping now...", show_alert=False)
+
+
+class _CbMsgProxy:
+    """A button-tap 'message': the chat of the tapped message, but the real user as sender."""
+
+    def __init__(self, base_msg, real_user, text: str = ""):
+        self._base_msg = base_msg
+        self.from_user = real_user
+        self.text = text
+
+    def __getattr__(self, name):
+        return getattr(self._base_msg, name)
+
+
+def _resume_list_view(uid: int):
+    recs = pause_store.list_paused(uid)
+    if not recs:
+        return None, None
+    text = (
+        f"⏸ **Your Paused Stories ({len(recs)})**\n\n"
+        "Tap a story to continue downloading from where you stopped."
+    )
+    rows = []
+    for r in recs:
+        label = f"📚 {str(r.get('title') or r.get('slug'))[:34]} • {r.get('left', '?')} left"
+        rows.append([premium_emoji.btn(label, callback_data=f"rsm:{r['key']}", style="primary")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+@app.on_message(filters.command("resume") & filters.private)
+async def cmd_resume(_, msg: Message):
+    text, markup = _resume_list_view(msg.from_user.id)
+    if not text:
+        return await msg.reply_text(
+            "📭 **No paused stories yet.**\n\n"
+            "While a story is downloading, tap **⏸ Pause** - it is saved here and you can continue it later."
+        )
+    await msg.reply_text(text, reply_markup=markup)
+
+
+@app.on_callback_query(filters.regex(r"^rsm:([0-9a-f]{10})$"))
+async def cb_resume_pick(_, query: CallbackQuery):
+    uid = query.from_user.id
+    key = query.matches[0].group(1)
+    rec = pause_store.get_paused(uid, key)
+    if not rec:
+        return await query.answer("This story is no longer in your resume list.", show_alert=True)
+    if uid in ACTIVE_DOWNLOAD_RUNNING:
+        return await query.answer("A download is already running - pause or cancel it first.", show_alert=True)
+    _has_sub_or_trial = bool(db_get_active_subscriptions(uid))
+    if not _has_sub_or_trial:
+        _tr = db_get_trial(uid)
+        _has_sub_or_trial = bool(_tr and _tr.get("is_active"))
+    if not (_has_full_bot_access(uid) or _has_sub_or_trial):
+        await query.answer("Subscription required.", show_alert=True)
+        return await send_no_sub_notice(query.message.chat.id, user_id=uid)
+
+    await query.answer("▶️ Resuming...", show_alert=False)
+    try:
+        kuku = await _load_kuku_full(rec["slug"], rec.get("lang") or get_user_lang(uid))
+    except Exception as e:
+        return await query.message.reply_text(f"{Emojis.CROSS} Could not open the story: `{e}`")
+    mode = rec.get("mode") or "audio"
+    total = kuku.get_total_episodes()
+    indices = [i for i in pause_store.from_spec(rec.get("remaining", "")) if (not total or i <= total)]
+    if not indices:
+        pause_store.remove_paused(uid, key)
+        return await query.message.reply_text(f"{Emojis.CHECK} Nothing is left to download for this story.")
+
+    USER_STATE[uid] = {"kuku": kuku, "mode": mode, "resume_key": key}
+    try:                                   # the normal story card: Audio / Video / Cover / Artist / Pause / Cancel...
+        await send_show_card(app, query.message.chat.id, kuku, mode, uid=uid)
+    except Exception as e:
+        log.warning(f"resume: card could not be sent: {e}")
+    await run_download_wizard(_CbMsgProxy(query.message, query.from_user, "resume"), kuku, indices,
+                              mode=mode, resume_run=True)
+
+
+@app.on_callback_query(filters.regex(r"^rsm_rm:([0-9a-f]{10})$"))
+async def cb_resume_remove(_, query: CallbackQuery):
+    uid = query.from_user.id
+    key = query.matches[0].group(1)
+    removed = pause_store.remove_paused(uid, key)
+    st = USER_STATE.get(uid) or {}
+    if st.get("resume_key") == key:
+        st.pop("resume_key", None)
+        USER_STATE[uid] = st
+    await query.answer("🗑 Removed from your resume list" if removed else "Already removed.", show_alert=False)
+    if st.get("kuku"):                      # same card: the Remove button turns back into Save this Story
+        await _edit_card_inplace(query, st["kuku"].slug, st.get("mode", "audio"), uid, st, with_text=False)
+
+
+@app.on_callback_query(filters.regex(r"^dl_pause_active$"))
+async def cb_dl_pause_active(_, query: CallbackQuery):
+    uid = query.from_user.id
+    if uid not in ACTIVE_DOWNLOAD_RUNNING:
+        return await query.answer("⏸ Nothing is downloading right now, so there is nothing to pause.", show_alert=True)
+    _request_stop(uid, pause=True)
+    await query.answer("⏸ Pausing... your progress is being saved. Use /resume later.", show_alert=False)
 
 
 async def send_show_card(client: Client, chat_id: int, kuku: KuKuFM, mode: str, reply_to_msg_id: Optional[int] = None, status_msg: Optional[Message] = None, uid: int = 0):
@@ -3723,10 +3846,37 @@ async def cmd_search(_, msg: Message):
     USER_STATE[msg.from_user.id] = {"awaiting_search_query": True}
     cur_lang = get_user_lang(msg.from_user.id).upper()
     await msg.reply_text(
-        f"**{Emojis.BOOK} Search KuKuFM Stories ({cur_lang})**\n\n"
-        f"👉 Please send the story name or keyword you want to search:\n"
-        f"(e.g. `Alpha Devathai`, `King`, `Rich Dad`, or `Love Story`)"
+        f"📚 Ꮪᴇᴀʀᴄʜ ᏦᴜᏦᴜᎰᎷ Ꮪᴛᴏʀɪᴇs 🌐\n\n"
+        f"✨ Ꮪᴇɴᴅ ᴛʜᴇ sᴛᴏʀʏ ɴᴀᴍᴇ ᴏʀ ᴀɴʏ ᴋᴇʏᴡᴏʀᴅ ʏᴏᴜ ᴡᴀɴᴛ ᴛᴏ sᴇᴀʀᴄʜ 🔍\n\n"
+        f"🗣️ Ꮮᴀɴɢᴜᴀɢᴇ : {cur_lang}\n\n"
+        f"💡 Ꭼxᴀᴍᴘʟᴇs: Alpha Devathai, King, Rich Dad, Love Story",
+        reply_markup=InlineKeyboardMarkup([[
+            premium_emoji.btn("🏠 Home", callback_data="search_home", style="primary")
+        ]]),
     )
+
+
+@app.on_callback_query(filters.regex(r"^search_home$"))
+async def cb_search_home(_, query: CallbackQuery):
+    """🏠 Home under the search prompt -> back to the /start screen."""
+    uid = query.from_user.id
+    USER_STATE.pop(uid, None)
+    SEARCH_RESULTS_CACHE.pop(uid, None)
+    await query.answer()
+
+    class _HomeMsg:
+        def __init__(self, base, user):
+            self._base = base
+            self.from_user = user
+            self.text = "/start"
+
+        def __getattr__(self, name):
+            return getattr(self._base, name)
+
+    try:
+        await cmd_start(_, _HomeMsg(query.message, query.from_user))
+    except Exception as e:
+        log.warning(f"search_home -> /start failed: {e}")
 
 
 SEARCH_RESULTS_CACHE: Dict[int, Dict[str, Any]] = {}
@@ -4480,7 +4630,7 @@ async def _recover_last_show(uid: int) -> Optional[dict]:
     "start", "help", "cancel", "dl", "fix", "whoami", "stats", "adduser",
     "removeuser", "users", "broadcast", "admin", "addadmin", "removeadmin",
     "admins", "addsub", "removesub", "subinfo", "subs", "mysub", "search", "s", "lang",
-    "premium", "trial", "trialinfo", "settrial", "resettrial", "setpremium", "addpremium", "setstartnormal", "setstartpremium", "setphotonormal", "setphotopremium", "custom_message_keyboard", "cmk", "preset_premium_6", "setprem6", "addbtn", "addstartbtn", "clearbtn", "clearstartbtn", "shortcut", "shortcuts", "setshortcut", "delshortcut", "metadata", "set_save", "set_artist", "setartist", "remove_artist", "set_thumb", "remove_thumb", "set_caption", "remove_caption", "set_kuku_referral_token", "view_kuku_fm_referral_token", "remindexpiry", "id"
+    "premium", "trial", "trialinfo", "settrial", "resettrial", "setpremium", "addpremium", "setstartnormal", "setstartpremium", "setphotonormal", "setphotopremium", "custom_message_keyboard", "cmk", "preset_premium_6", "setprem6", "addbtn", "addstartbtn", "clearbtn", "clearstartbtn", "shortcut", "shortcuts", "setshortcut", "delshortcut", "metadata", "set_save", "set_artist", "setartist", "remove_artist", "set_thumb", "remove_thumb", "set_caption", "remove_caption", "set_kuku_referral_token", "view_kuku_fm_referral_token", "remindexpiry", "id", "resume"
 ]))
 async def handle_text_messages(client: Client, msg: Message):
     text = (msg.text or "").strip()
@@ -4850,10 +5000,7 @@ async def handle_text_messages(client: Client, msg: Message):
     if state and state.get("awaiting_kuku_token") and text:
         state.pop("awaiting_kuku_token", None)
         saved = _save_kuku_token_value(text.lstrip(">").strip())
-        return await msg.reply_text(
-            f"{Emojis.CHECK} **KuKuFM Referral / Refresh Token Updated!**\n\n"
-            f"🔑 **Active Token:** `{saved}`" + _token_expiry_footer(saved)
-        )
+        return await msg.reply_text(_token_set_reply_text(saved))
 
     if state and state.get("awaiting_start_photo"):
         photo_mode = state.pop("awaiting_start_photo")
@@ -4914,6 +5061,14 @@ async def handle_text_messages(client: Client, msg: Message):
         USER_STATE.pop(uid, None)
         return await execute_search(msg, text)
 
+    # A plain name / keyword = search it, exactly like a pasted story link opens the story
+    # (no /start and no /search needed).
+    _busy_prompt = bool(state) and (any(k in state for k in _PENDING_INPUT_KEYS) or state.get("awaiting_ep_range"))
+    if (text and not _busy_prompt and not _looks_like_range(text) and len(text) <= 100
+            and "://" not in text and not text.startswith("/")):
+        USER_STATE.pop(uid, None)
+        return await execute_search(msg, text)
+
     if not state or "kuku" not in state:
         if not _looks_like_range(text):
             return                                   # normal chat text: nothing to do
@@ -4959,17 +5114,40 @@ def _get_current_kuku_token_value() -> str:
 
 
 def _save_kuku_token_value(tok: str) -> str:
+    """Save the NEW token everywhere (database / MongoDB / env / config) and make every running download
+    session use it at once. The old token is replaced - it is not kept anywhere."""
     clean = token_expiry.clean_token(tok)
     try:
         token_expiry.record_token_set(clean)      # remember WHEN it was set (before it is overwritten)
     except Exception as e:
         log.debug(f"record_token_set failed: {e}")
-    config.KUKU_REFRESH_TOKEN = clean
-    try:
-        db_set_setting("kuku_refresh_token", clean)
-    except Exception:
-        pass
+    activate_kuku_refresh_token(clean)
     return clean
+
+
+def _token_set_reply_text(token: str) -> str:
+    """Reply after the owner sets a token: expiry / time left are READ from the token itself (its `exp`).
+    A token without `exp` (a fake / test word) gets the joke line instead of made-up numbers."""
+    head = (
+        f"{Emojis.CHECK} **KuKuFM Referral / Refresh Token Updated!**\n\n"
+        f"🔑 **Active Token:** `{token}`"
+    )
+    exp = token_expiry.token_exp_from_jwt(token)
+    if not exp:
+        return head + "\n\n⏳ He He He Just your Kidding 😂 With Premium users or you want chek Bugs."
+    remaining = exp - int(time.time())
+    payload = token_expiry.decode_jwt_payload(token) or {}
+    lines = [head, ""]
+    if payload.get("user_id"):
+        lines.append(f"👤 **Token User ID:** `{payload['user_id']}`")
+    lines.append(f"⏳ **Expires:** `{token_expiry.fmt_ist(exp)}`")
+    if remaining > 0:
+        lines.append(f"⌛ **Remaining:** `{token_expiry.fmt_remaining(remaining)}` _(read from the token)_")
+        lines.append("🔔 I will remind you here 24 hours before it expires.")
+    else:
+        lines.append("🔴 **This token is already EXPIRED.** Please set a fresh one.")
+    lines.append("✅ Saved and used instantly for all downloads (old token removed).")
+    return "\n".join(lines)
 
 
 def _token_expiry_footer(token: str) -> str:
@@ -5111,10 +5289,7 @@ async def cmd_set_kuku_referral_token(_, msg: Message):
             "Send the new KuKuFM refresh/referral token now, or `/cancel`."
         )
     saved = _save_kuku_token_value(token_arg)
-    await msg.reply_text(
-        f"{Emojis.CHECK} **KuKuFM Referral / Refresh Token Updated!**\n\n"
-        f"🔑 **Active Token:** `{saved}`" + _token_expiry_footer(saved)
-    )
+    await msg.reply_text(_token_set_reply_text(saved))
 
 
 @app.on_message(filters.command("view_kuku_fm_referral_token") & filters.private)
@@ -5347,6 +5522,7 @@ def build_admin_panel_text(user_id: int) -> str:
         "• `/cancel` — Cancel current action or stop active download\n"
         "• `/help` — Show download guide & usage help\n"
         "• `/id` — Show your Telegram user ID (tap to copy)\n"
+        "• `/resume` — Continue your paused stories (pause with the ⏸ button)\n"
         "• `/whoami` — Show your account, ID, role & subscription status\n\n"
         "🛠️ **Admin Commands (Line by Line with Usage):**\n"
         "• `/admin` — Open this Admin Dashboard panel\n"
@@ -5746,7 +5922,34 @@ async def cmd_admins(_, msg: Message):
     await msg.reply_text(f"**{Emojis.USERS} Bot Administrators ({len(admins)+1})**\n\n" + "\n".join(lines))
 
 
-async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: str = "audio", force_fresh: bool = False):
+async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: str = "audio",
+                              force_fresh: bool = False, resume_run: bool = False):
+    """Runs one download batch. Registers the run so /cancel, the Cancel button and the Pause button
+    can stop it immediately (ffmpeg is killed, a running upload is aborted)."""
+    uid = msg.from_user.id
+    ev = threading.Event()
+    kuku.cancel_event = ev
+    ACTIVE_DOWNLOAD_EVENTS.setdefault(uid, set()).add(ev)
+    _ACTIVE_COUNT[uid] = _ACTIVE_COUNT.get(uid, 0) + 1
+    ACTIVE_DOWNLOAD_RUNNING.add(uid)
+    try:
+        return await _run_download_wizard_impl(msg, kuku, indices, mode=mode, force_fresh=force_fresh,
+                                               resume_run=resume_run)
+    finally:
+        evs = ACTIVE_DOWNLOAD_EVENTS.get(uid)
+        if evs is not None:
+            evs.discard(ev)
+            if not evs:
+                ACTIVE_DOWNLOAD_EVENTS.pop(uid, None)
+        _ACTIVE_COUNT[uid] = max(0, _ACTIVE_COUNT.get(uid, 1) - 1)
+        if not _ACTIVE_COUNT[uid]:
+            _ACTIVE_COUNT.pop(uid, None)
+            ACTIVE_DOWNLOAD_RUNNING.discard(uid)
+            ACTIVE_DOWNLOAD_PAUSE.discard(uid)
+
+
+async def _run_download_wizard_impl(msg: Message, kuku: KuKuFM, indices: list, mode: str = "audio",
+                                    force_fresh: bool = False, resume_run: bool = False):
     uid = msg.from_user.id
     is_trial_only = False
     if not is_owner(uid) and not is_admin(uid) and uid not in config.AUTH_USERS:
@@ -5805,7 +6008,7 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
         import requests
         html_txt = overall_txt.replace("**", "").replace("`", "")
         html_txt = re.sub(r'<emoji\s+id="([^"]+)">([^<]*)</emoji>', r'\2', html_txt)
-        cancel_rows = [[{"text": "❌ Cancel", "callback_data": "dl_cancel_active", "style": "danger"}]]
+        cancel_rows = [[{"text": "⏸ Pause", "callback_data": "dl_pause_active", "style": "primary"}, {"text": "❌ Cancel", "callback_data": "dl_cancel_active", "style": "danger"}]]
         r = requests.post(
             f"https://api.telegram.org/bot{config.BOT_TOKEN}/sendMessage",
             json={
@@ -5834,7 +6037,7 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
                     clean_t = re.sub(r'<emoji\s+id="([^"]+)">([^<]*)</emoji>', r'\2', (text or "").replace("**", "").replace("`", ""))
                     rm = None
                     if reply_markup is not None:
-                        rm = {"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "dl_cancel_active", "style": "danger"}]]}
+                        rm = {"inline_keyboard": [[{"text": "⏸ Pause", "callback_data": "dl_pause_active", "style": "primary"}, {"text": "❌ Cancel", "callback_data": "dl_cancel_active", "style": "danger"}]]}
                     payload = {
                         "chat_id": int(self.chat.id),
                         "message_id": int(self.id),
@@ -5871,20 +6074,16 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
     start_time = time.time()
     success, failed = 0, 0
     cancelled = False
+    stop_pos = None                 # position (1-based) of the episode that was running when stopped
+    done_list: list = []            # episodes sent successfully in THIS run
     ACTIVE_DOWNLOAD_CANCEL.discard(uid)
+    ACTIVE_DOWNLOAD_PAUSE.discard(uid)
     ACTIVE_DOWNLOAD_RUNNING.add(uid)
 
     for pos, idx in enumerate(indices, 1):
         if uid in ACTIVE_DOWNLOAD_CANCEL:
             cancelled = True
-            try:
-                await safe_edit(
-                    overall,
-                    f"{Emojis.CROSS} **Download Cancelled**\n"
-                    f"Stopped after **{success}** sent, **{failed}** failed."
-                )
-            except Exception:
-                pass
+            stop_pos = pos
             break
         def _format_sentence_case_body(s: str) -> str:
             txt = (s or "").strip()
@@ -5986,6 +6185,10 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
         cached_entry = None if force_fresh else get_cached_file(kuku.show_id, idx, cache_mode)
 
         if cached_entry and cached_entry.get("file_id"):
+            if uid in ACTIVE_DOWNLOAD_CANCEL:
+                cancelled = True
+                stop_pos = pos
+                break
             try:
                 log.info(f"Sending ep {idx} directly from Telegram file_id cache...")
                 file_id = cached_entry["file_id"]
@@ -6010,6 +6213,7 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
                         caption=_build_final_ep_caption(idx, ep_caption_label, ep_title),
                     )
                 success += 1
+                done_list.append(idx)
                 if is_trial_only:
                     db_increment_trial_usage(uid, 1)
                 await asyncio.sleep(0.3)
@@ -6059,11 +6263,41 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
             title, path = await asyncio.to_thread(
                 kuku.download_episode, idx, show_dir, cb, mode=mode, force_fresh=force_fresh
             )
+        except DownloadCancelled:
+            cancelled = True
+            stop_pos = pos
+            try:
+                await progress_msg.delete()
+            except Exception:
+                pass
+            break
         except Exception as e:
+            if uid in ACTIVE_DOWNLOAD_CANCEL:          # failed only because the user stopped it
+                cancelled = True
+                stop_pos = pos
+                try:
+                    await progress_msg.delete()
+                except Exception:
+                    pass
+                break
             log.exception(f"download ep {idx} failed")
             await safe_edit(progress_msg, f"{Emojis.CROSS} Episode {idx} failed:\n`{e}`")
             failed += 1
             continue
+
+        if uid in ACTIVE_DOWNLOAD_CANCEL:              # finished just as the user pressed Cancel / Pause
+            cancelled = True
+            stop_pos = pos
+            try:
+                if path and path.exists():
+                    path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            try:
+                await progress_msg.delete()
+            except Exception:
+                pass
+            break
 
         if not path or not path.exists():
             log.error(f"Episode {idx} download failed: path does not exist")
@@ -6093,6 +6327,11 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
         last_upload = [0.0]
 
         async def upload_progress(current, total_):
+            if uid in ACTIVE_DOWNLOAD_CANCEL:           # Cancel / Pause: abort the upload on the spot
+                _stop = getattr(app, "stop_transmission", None)
+                if _stop:
+                    _stop()                              # raises StopTransmission -> pyrogram aborts the upload
+                raise DownloadCancelled()
             now = time.time()
             if now - last_upload[0] < 2.5 and current < total_:
                 return
@@ -6174,6 +6413,9 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
                     progress=upload_progress,
                 )
 
+            if uploaded_msg is None and uid in ACTIVE_DOWNLOAD_CANCEL:
+                raise DownloadCancelled()
+
             if uploaded_msg:
                 media_obj = uploaded_msg.video if mode == "video" else uploaded_msg.audio
                 if media_obj:
@@ -6193,6 +6435,7 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
                     )
 
             success += 1
+            done_list.append(idx)
             if is_trial_only:
                 db_increment_trial_usage(uid, 1)
             log.info(f"Successfully processed and uploaded ep {idx}: '{title}'")
@@ -6211,7 +6454,33 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
                 await progress_msg.delete()
             except Exception:
                 pass
+        except DownloadCancelled:
+            cancelled = True
+            stop_pos = pos
+            try:
+                if path.exists():
+                    path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            try:
+                await progress_msg.delete()
+            except Exception:
+                pass
+            break
         except Exception as e:
+            if uid in ACTIVE_DOWNLOAD_CANCEL:           # the upload died because the user stopped it
+                cancelled = True
+                stop_pos = pos
+                try:
+                    if path.exists():
+                        path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                try:
+                    await progress_msg.delete()
+                except Exception:
+                    pass
+                break
             log.exception(f"upload ep {idx} failed")
             await safe_edit(progress_msg, f"{Emojis.CROSS} Upload failed: `{e}`")
             failed += 1
@@ -6225,6 +6494,40 @@ async def run_download_wizard(msg: Message, kuku: KuKuFM, indices: list, mode: s
                 log.warning(f"Could not remove local file {path} after failure: {cleanup_err}")
 
     elapsed = time.time() - start_time
+    try:                                    # delivered episodes leave the paused list of this story
+        pause_store.mark_done(uid, kuku.slug, done_list)
+    except Exception as e:
+        log.debug(f"pause mark_done failed: {e}")
+
+    if cancelled:
+        was_pause = uid in ACTIVE_DOWNLOAD_PAUSE
+        remaining = list(indices[(stop_pos or 1) - 1:])
+        if was_pause and remaining:
+            try:
+                pause_store.save_paused(
+                    uid, kuku.slug, kuku.get_title() or kuku.slug, kuku.preferred_lang, mode, remaining,
+                    kuku.get_total_episodes(), replace=resume_run, author=kuku.get_author() or "",
+                    language=kuku.get_language() or "",
+                )
+                text = (
+                    f"⏸ **Download Paused & Saved**\n\n"
+                    f"📚 {kuku.get_title()}\n"
+                    f"✅ Sent: **{success}**   ⏳ Left: **{len(remaining)}**\n\n"
+                    f"Send /resume any time to continue from where you stopped."
+                )
+            except Exception as e:
+                log.warning(f"Could not save the paused story: {e}")
+                text = f"{Emojis.CROSS} Paused, but saving the progress failed: `{e}`"
+        elif was_pause:
+            text = f"{Emojis.CHECK} Nothing left to pause - everything was already sent."
+        else:
+            text = (
+                f"{Emojis.CROSS} **Download Cancelled**\n"
+                f"Stopped after **{success}** sent, **{failed}** failed."
+            )
+        ACTIVE_DOWNLOAD_PAUSE.discard(uid)
+        return await safe_edit(overall, text)
+
     summary = (
         f"**{Emojis.CHECK} Batch complete**\n\n"
         f"Success: **{success}**\n"

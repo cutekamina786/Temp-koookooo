@@ -16,7 +16,7 @@ def is_kuku_link_text(text: str) -> bool:
     if not text:
         return False
     low = text.lower()
-    return any(tok in low for tok in ("kukufm.com", "links.kukufm", "kukutv.com", "links.kukutv"))
+    return any(tok in low for tok in ("kukufm.com", "links.kukufm", "kukutv.com", "links.kukutv", "kukutv.app"))
 
 
 def extract_lang_from_url(url: str) -> str:
@@ -37,7 +37,7 @@ def extract_lang_from_url(url: str) -> str:
 def extract_kukufm_slug(url: str) -> str:
     url = extract_kuku_url(url).strip()
 
-    if "links.kukufm.com" in url or "links.kukutv.com" in url or (
+    if "links.kukufm.com" in url or "links.kukutv.com" in url or "links.kukutv.app" in url or (
         url.startswith("http")
         and "/show/" not in url
         and "/channels/" not in url
@@ -63,7 +63,7 @@ def extract_kukufm_slug(url: str) -> str:
     url = re.sub(r"://+", "://", url)
     url = re.sub(r"(?<!:)//+", "/", url)
 
-    m = re.search(r"(?:kukufm|kukutv)\.com/(?:show|channels|episode|episodes)/([a-zA-Z0-9\-]+)", url, flags=re.IGNORECASE)
+    m = re.search(r"(?:kukufm|kukutv)\.(?:com|app)/(?:show|channels|episode|episodes)/([a-zA-Z0-9\-]+)", url, flags=re.IGNORECASE)
     if m:
         return m.group(1)
 

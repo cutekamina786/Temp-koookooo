@@ -670,3 +670,59 @@ def local_title_from_english(en: str, lang_name: str) -> str:
 
     out = translate_text(en, code, "en", accept=_ok)
     return out if _ok(out) else ""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# plays / rating scraped from a public show page (kukufm.com / kukutv.com / kukutv.app ...)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def stats_from_html(html: str) -> Dict[str, Any]:
+    """Plays / rating / rating-count from a page: JSON-LD (schema.org aggregateRating), the Next.js
+    data blob and plain 'ratingValue' / '261M plays' texts."""
+    out = {"plays": 0, "rating": 0.0, "rating_count": 0}
+    if not html:
+        return out
+    try:
+        import json as _json
+        blobs = re.findall(r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html, flags=re.S | re.I)
+        m = re.search(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, flags=re.S)
+        if m:
+            blobs.append(m.group(1))
+        for raw in blobs:
+            try:
+                data = _json.loads(raw.strip())
+            except Exception:
+                continue
+            nodes = data if isinstance(data, list) else [data]
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                ar = node.get("aggregateRating")
+                if isinstance(ar, dict):
+                    rv = _to_number(ar.get("ratingValue"))
+                    rc = _to_number(ar.get("ratingCount") or ar.get("reviewCount"))
+                    if rv and 0 < rv <= 5 and not out["rating"]:
+                        out["rating"] = float(rv)
+                    if rc and rc > 0 and not out["rating_count"]:
+                        out["rating_count"] = int(rc)
+                st = extract_stats(node)
+                for k in ("plays", "rating", "rating_count"):
+                    if not out[k] and st[k]:
+                        out[k] = st[k]
+        if not out["rating"]:
+            mm = re.search(r'"?ratingValue"?\s*[:=]\s*"?([0-5](?:\.\d+)?)', html)
+            if mm:
+                out["rating"] = float(mm.group(1))
+        if not out["rating_count"]:
+            mm = re.search(r'"?(?:ratingCount|reviewCount)"?\s*[:=]\s*"?(\d+)', html)
+            if mm:
+                out["rating_count"] = int(mm.group(1))
+        if not out["plays"]:
+            mm = re.search(r'(\d[\d.,]*\s*(?:[KkMmBb]|lakh|crore|Cr)?)\+?\s*(?:plays|listens|views)\b', html, flags=re.I)
+            if mm:
+                num = _to_number(mm.group(1).replace(" ", ""))
+                if num and num >= 100:
+                    out["plays"] = int(num)
+    except Exception:
+        pass
+    return out

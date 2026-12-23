@@ -39,6 +39,19 @@ def esc(value: Any) -> str:
     return _html.escape(str(value), quote=False)
 
 
+def _label_html(label: str) -> str:
+    """'👤 Author' -> '<tg-emoji emoji-id=ID>👤</tg-emoji> Author' when a Premium emoji is configured."""
+    try:
+        import premium_emoji
+        rest, emoji_id = premium_emoji.split_button_emoji(label)
+        if emoji_id:
+            emoji_char = label[: len(label) - len(rest)].strip()
+            return f'<tg-emoji emoji-id="{emoji_id}">{esc(emoji_char)}</tg-emoji> {esc(rest)}'
+    except Exception as exc:                       # never break a card because of an emoji
+        log.debug("premium label skipped: %s", exc)
+    return esc(label)
+
+
 def rich_table_html(data: Sequence[Pair], bordered: bool = True, striped: bool = False,
                     compact: bool = False, header: Optional[Tuple[str, str]] = None) -> str:
     """Native Telegram table: label | value rows. Values are escaped here."""
@@ -52,7 +65,7 @@ def rich_table_html(data: Sequence[Pair], bordered: bool = True, striped: bool =
     if header:
         out.append(f"<tr><th{cell}>{esc(header[0])}</th><th{cell}>{esc(header[1])}</th></tr>")
     for key, value in rows:
-        out.append(f"<tr><td{cell}><b>{esc(key)}</b></td><td{cell}>{esc(value)}</td></tr>")
+        out.append(f"<tr><td{cell}><b>{_label_html(key)}</b></td><td{cell}>{esc(value)}</td></tr>")
     out.append("</table>")
     return "".join(out)
 
@@ -68,6 +81,21 @@ def build_card_html(title_html: str, rows: Sequence[Pair], hint_html: str = "") 
     if hint_html:
         parts.append(f"<blockquote>{hint_html}</blockquote>")      # shown as a Telegram quote
     return "".join(parts)
+
+
+_CUSTOM_EMOJI_FULL = re.compile(r'<tg-emoji[^>]*emoji-id="(\d+)"[^>]*>(.*?)</tg-emoji>', re.S)
+# 0 = <tg-emoji emoji-id="ID">😀</tg-emoji>   1 = <img src="tg://emoji?id=ID" alt="😀"/>   2 = plain emoji
+_GOOD_EMOJI_MODE = 0
+
+
+def _emoji_body(html_body: str, mode: int) -> str:
+    if mode <= 0:
+        return html_body
+    if mode == 1:
+        return _CUSTOM_EMOJI_FULL.sub(
+            lambda m: f'<img src="tg://emoji?id={m.group(1)}" alt="{_html.escape(m.group(2), quote=True)}"/>',
+            html_body or "")
+    return strip_custom_emoji(html_body)
 
 
 def strip_custom_emoji(html_text: str) -> str:
@@ -165,12 +193,13 @@ def _rich_request(token: str, method: str, fields: Dict[str, Any], html_body: st
       * Telegram can not fetch the cover URL        -> cover uploaded with the request (attach://)
       * button colours rejected                     -> same buttons without colour
     Anything else (or a second failure of the same kind) is raised as RichMessageError."""
-    strip_emoji = False
+    global _GOOD_EMOJI_MODE
+    emoji_mode = _GOOD_EMOJI_MODE if "tg-emoji" in html_body else 2
     upload_cover = False
     plain_buttons = False
     last: Optional[RichMessageError] = None
-    for _ in range(6):
-        body = strip_custom_emoji(html_body) if strip_emoji else html_body
+    for _ in range(8):
+        body = _emoji_body(html_body, emoji_mode)
         rich: Dict[str, Any] = {"html": body}
         cover_bytes = None
         if cover_url:
@@ -185,15 +214,21 @@ def _rich_request(token: str, method: str, fields: Dict[str, Any], html_body: st
             # the photo block is always the first block of the message
             rich["html"] = f'<img src="{_html.escape(src, quote=True)}"/>' + body
         try:
-            return _call(token, method, fields, rich,
-                         _strip_styles(rows) if plain_buttons else rows, cover_bytes)
+            result = _call(token, method, fields, rich,
+                           _strip_styles(rows) if plain_buttons else rows, cover_bytes)
+            if "tg-emoji" in html_body:
+                _GOOD_EMOJI_MODE = emoji_mode          # remember the syntax Telegram accepted
+            return result
         except RichMessageError as exc:
             last = exc
             desc = exc.description.lower()
             if exc.not_modified:
                 raise
-            if not strip_emoji and "emoji" in desc:
-                strip_emoji = True
+            if emoji_mode < 2 and "tg-emoji" in html_body and any(
+                    w in desc for w in ("emoji", "entit", "unsupported", "unknown tag", "can't parse")):
+                log.warning("Rich message: Premium emoji syntax %d refused (%s) - trying the next one",
+                            emoji_mode, exc.description)
+                emoji_mode += 1
             elif cover_url and not upload_cover and any(
                     w in desc for w in ("photo", "image", "wrong file", "http url", "failed to get",
                                         "wrong type", "media")):

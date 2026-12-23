@@ -1,0 +1,27 @@
+# Render Blueprint - used by the "Deploy to Render" button
+services:
+  - type: web
+    name: kukufm-bot
+    runtime: docker            # builds ./Dockerfile (Python 3.12 + ffmpeg)
+    plan: free                 # use "starter" so the bot never sleeps
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: KUKU_REFRESH_TOKEN
+        sync: false
+      - key: MONGO_URL
+        sync: false
+      - key: AUTH_USERS
+        sync: false
+      - key: KUKU_LANG
+        value: all
+      - key: AUDIO_FORMAT
+        value: m4a

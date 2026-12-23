@@ -17,10 +17,19 @@ from urllib.parse import urljoin, urlparse
 from show_meta import (
     extract_stats, title_candidates, split_titles, combine_title, genres_to_english,
     english_only_genres, is_latin_text, has_non_latin, format_plays, format_rating,
-    english_title_from_local, local_title_from_english,
+    english_title_from_local, local_title_from_english, stats_from_html,
 )
 
 log = logging.getLogger("downloader")
+
+
+class DownloadCancelled(Exception):
+    """Raised inside a download when the user pressed Cancel / Pause (/cancel)."""
+
+
+# A NEW refresh token set by the owner must be used by every live session INSTANTLY (also by downloads
+# that are already running) - the old token is dropped. Sessions compare their version with this one.
+_TOKEN_STATE = {"ver": 0, "token": ""}
 
 SUPPORTED_LANGUAGES = [
     "all",
@@ -334,9 +343,23 @@ def get_effective_kuku_refresh_token() -> str:
     return (config.KUKU_REFRESH_TOKEN or "").strip()
 
 
+def activate_kuku_refresh_token(new_token: str) -> str:
+    """Owner set a NEW token: save it everywhere (db / mongo / env / config) and make every running
+    session switch to it at once. The old token is not kept anywhere."""
+    tok = set_effective_kuku_refresh_token(new_token)
+    try:
+        import os
+        os.environ["KUKU_REFRESH_TOKEN"] = tok
+    except Exception:
+        pass
+    return tok
+
+
 def set_effective_kuku_refresh_token(new_token: str) -> str:
     tok = (new_token or "").strip()
     config.KUKU_REFRESH_TOKEN = tok
+    _TOKEN_STATE["token"] = tok
+    _TOKEN_STATE["ver"] += 1
     try:
         from token_expiry import record_token_set
         record_token_set(tok)          # remember when this token was set (expiry reminder)
@@ -359,6 +382,7 @@ class KuKuFMSession:
         self.access_token: Optional[str] = None
         self.cloudfront_cookies: Dict[str, str] = {}
         self._lock = threading.Lock()
+        self._tok_ver = _TOKEN_STATE["ver"]
 
         default_lang = (config.KUKU_LANG or "all").strip().lower()
         self.s = requests.Session()
@@ -388,7 +412,25 @@ class KuKuFMSession:
     def has_credentials(self) -> bool:
         return bool(self.refresh_token)
 
+    def _sync_token(self) -> None:
+        """Switch to the newest owner-set token (drops the old refresh + access token)."""
+        if self._tok_ver == _TOKEN_STATE["ver"]:
+            return
+        self._tok_ver = _TOKEN_STATE["ver"]
+        new = (_TOKEN_STATE["token"] or "").strip()
+        if new and new != self.refresh_token:
+            with self._lock:
+                self.refresh_token = new
+                self.access_token = None
+                self.s.headers.pop("authorization", None)
+                try:
+                    self.s.cookies.clear(domain=".kukufm.com", path="/", name="jwtToken")
+                except Exception:
+                    pass
+            log.info("KuKuFM session switched to the newly set refresh token")
+
     def refresh_access_token(self) -> str:
+        self._sync_token()
         with self._lock:
             if not self.refresh_token:
                 raise ValueError("KukuFM refresh token not configured")
@@ -444,6 +486,7 @@ class KuKuFMSession:
         return False
 
     def request(self, method: str, url: str, **kwargs) -> requests.Response:
+        self._sync_token()
         if self.has_credentials and not self.access_token:
             self.refresh_access_token()
 
@@ -759,6 +802,7 @@ class KuKuFM:
         self.description: str = ""
         self.cover_url: str = ""
         self.total_episodes: int = 0
+        self.cancel_event = threading.Event()      # set by the bot on Cancel / Pause
         self.plays: int = 0
         self.rating: float = 0.0
         self.rating_count: int = 0
@@ -934,6 +978,37 @@ class KuKuFM:
                                         break
                 except Exception:
                     pass
+            # plays / rating still missing -> public pages of the Kuku TV / Kuku FM domains
+            if not (self.plays and self.rating):
+                try:
+                    import requests as _rq
+                    ua = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
+                          "Accept": "text/html,application/xhtml+xml"}
+                    ids = [x for x in (self.slug, self.show_id) if x]
+                    urls = []
+                    for host in ("kukutv.com", "www.kukutv.com", "kukutv.app", "kukufm.com"):
+                        for ident in ids:
+                            urls.append(f"https://{host}/show/{ident}")
+                    seen_urls = set()
+                    for url in urls:
+                        if url in seen_urls or (self.plays and self.rating):
+                            continue
+                        seen_urls.add(url)
+                        try:
+                            r = _rq.get(url, headers=ua, timeout=(3, 6), allow_redirects=True)
+                        except Exception:
+                            continue
+                        if not r.ok or not r.text:
+                            continue
+                        st = stats_from_html(r.text)
+                        if not self.plays and st["plays"]:
+                            self.plays = int(st["plays"])
+                        if not self.rating and st["rating"]:
+                            self.rating = float(st["rating"])
+                        if not self.rating_count and st["rating_count"]:
+                            self.rating_count = int(st["rating_count"])
+                except Exception as e:
+                    log.debug(f"kukutv stats skipped: {e}")
             # ONE of the two titles is still missing -> translate the one we have
             try:
                 if show_lang and show_lang != "english":
@@ -1404,11 +1479,16 @@ class KuKuFM:
             log.warning("HLS local playlist could not be written: %s", e)
             return None
 
+    def _raise_if_cancelled(self) -> None:
+        if self.cancel_event.is_set():
+            raise DownloadCancelled()
+
     def _run_ffmpeg(self, cmd: List[str], out_file: Path, expected_duration: float,
                     progress_cb: Optional[Callable[[float, str], None]]) -> Tuple[int, str]:
         """Run one ffmpeg command. Returns (exit code, cleaned error text); out_file is only
         valid when the code is 0."""
         started = time.time()
+        self._raise_if_cancelled()
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
         except FileNotFoundError:
@@ -1432,6 +1512,21 @@ class KuKuFM:
         err_thread = threading.Thread(target=_drain_err, daemon=True)
         err_thread.start()
 
+        # Cancel / Pause: kill ffmpeg the moment the user asks (no waiting for the episode to end)
+        stop_watch = threading.Event()
+
+        def _watch_cancel(p=proc):
+            while not stop_watch.is_set() and p.poll() is None:
+                if self.cancel_event.is_set():
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                    return
+                time.sleep(0.2)
+
+        threading.Thread(target=_watch_cancel, daemon=True).start()
+
         last_pct = 0.0
         for line in proc.stdout:
             line = line.strip()
@@ -1451,7 +1546,14 @@ class KuKuFM:
                     continue
 
         proc.wait()
+        stop_watch.set()
         err_thread.join(timeout=2)
+        if self.cancel_event.is_set():
+            try:
+                out_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise DownloadCancelled()
         rc = proc.returncode
         if rc == 0 and (not out_file.exists() or out_file.stat().st_size == 0):
             rc = 1
@@ -1541,6 +1643,7 @@ class KuKuFM:
         mode: str = "audio",
         force_fresh: bool = False,
     ) -> Tuple[str, Optional[Path]]:
+        self._raise_if_cancelled()
         ep = self.get_episode(index)
         if not ep:
             return f"Episode {index}", None
@@ -1610,6 +1713,7 @@ class KuKuFM:
 
         actual = 0.0
         for s_idx, stream_url in enumerate(stream_candidates):
+            self._raise_if_cancelled()
             # fresh CloudFront cookies for THIS stream (cookies of another story would give 403)
             self.session.refresh_cloudfront_cookies(sample_url=stream_url, reset=True)
 
