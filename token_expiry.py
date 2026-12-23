@@ -1,11 +1,4 @@
-"""KuKuFM refresh-token expiry tracking (used by /remindexpiry and the 24h auto reminder).
-
-How the expiry is found (best first):
-  1. The token is a JWT -> its payload has `exp` (unix time)  -> exact, "live" expiry.
-  2. Otherwise: the moment the token was saved + 15 days (minus 1 second).
-
-The moment a token is saved is stored in bot settings (`kuku_token_set_at`), so it survives restarts.
-"""
+#KuKuFM refresh-token expiry tracking (used by /remindexpiry and the 24h auto reminder).
 from __future__ import annotations
 
 import base64
