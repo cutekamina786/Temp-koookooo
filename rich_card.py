@@ -65,7 +65,7 @@ def rich_table_html(data: Sequence[Pair], bordered: bool = True, striped: bool =
     if header:
         out.append(f"<tr><th{cell}>{esc(header[0])}</th><th{cell}>{esc(header[1])}</th></tr>")
     for key, value in rows:
-        out.append(f"<tr><td{cell}><b>{_label_html(key)}</b></td><td{cell}>{esc(value)}</td></tr>")
+        out.append(f"<tr><td{cell}><b>{_label_html(key)}</b></td><td{cell}>{_label_html(value)}</td></tr>")
     out.append("</table>")
     return "".join(out)
 
@@ -198,6 +198,8 @@ def _rich_request(token: str, method: str, fields: Dict[str, Any], html_body: st
     upload_cover = False
     plain_buttons = False
     last: Optional[RichMessageError] = None
+    cover_words = ("photo", "image", "wrong file", "http url", "failed to get", "wrong type", "media",
+                   "web page content")
     for _ in range(8):
         body = _emoji_body(html_body, emoji_mode)
         rich: Dict[str, Any] = {"html": body}
@@ -216,23 +218,29 @@ def _rich_request(token: str, method: str, fields: Dict[str, Any], html_body: st
         try:
             result = _call(token, method, fields, rich,
                            _strip_styles(rows) if plain_buttons else rows, cover_bytes)
-            if "tg-emoji" in html_body:
-                _GOOD_EMOJI_MODE = emoji_mode          # remember the syntax Telegram accepted
+            if "tg-emoji" in html_body and emoji_mode < 2:
+                _GOOD_EMOJI_MODE = emoji_mode          # remember a Premium syntax only, never "plain"
+                if result.get("rich_message") and "custom_emoji" not in json.dumps(result["rich_message"]):
+                    log.warning("Rich message sent, but Telegram removed the Premium emoji (chat %s, type %s). "
+                                "The bot owner needs Telegram Premium; channels/groups may also be restricted.",
+                                fields.get("chat_id"), (result.get("chat") or {}).get("type"))
             return result
         except RichMessageError as exc:
             last = exc
             desc = exc.description.lower()
             if exc.not_modified:
                 raise
-            if emoji_mode < 2 and "tg-emoji" in html_body and any(
-                    w in desc for w in ("emoji", "entit", "unsupported", "unknown tag", "can't parse")):
+            can_downgrade = emoji_mode < 2 and "tg-emoji" in html_body
+            emoji_error = any(w in desc for w in ("emoji", "document_invalid", "document invalid"))
+            cover_error = bool(cover_url) and not emoji_error and any(w in desc for w in cover_words)
+            # a cover problem is checked first, so that it can never switch the Premium emoji off
+            if cover_error and not upload_cover:
+                upload_cover = True
+            elif can_downgrade and not cover_error and (emoji_error or any(
+                    w in desc for w in ("entit", "unsupported", "unknown tag", "can't parse"))):
                 log.warning("Rich message: Premium emoji syntax %d refused (%s) - trying the next one",
                             emoji_mode, exc.description)
                 emoji_mode += 1
-            elif cover_url and not upload_cover and any(
-                    w in desc for w in ("photo", "image", "wrong file", "http url", "failed to get",
-                                        "wrong type", "media")):
-                upload_cover = True
             elif cover_url and upload_cover and any(
                     w in desc for w in ("photo", "image", "media", "file")):
                 raise                                           # upload refused too: report it

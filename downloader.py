@@ -17,7 +17,7 @@ from urllib.parse import urljoin, urlparse
 from show_meta import (
     extract_stats, title_candidates, split_titles, combine_title, genres_to_english,
     english_only_genres, is_latin_text, has_non_latin, format_plays, format_rating,
-    english_title_from_local, local_title_from_english, stats_from_html,
+    english_title_from_local, local_title_from_english, stats_from_html, extract_status,
 )
 
 log = logging.getLogger("downloader")
@@ -806,6 +806,7 @@ class KuKuFM:
         self.plays: int = 0
         self.rating: float = 0.0
         self.rating_count: int = 0
+        self.status: str = ""                      # "running" / "completed" / "" (API did not say)
         self.title_en: str = ""
         self.title_local: str = ""
         self._extra_checked: bool = False
@@ -860,6 +861,8 @@ class KuKuFM:
         """Fill plays / rating / English + local title from a show dict (only empty fields)."""
         try:
             if isinstance(node, dict):
+                if not self.status:
+                    self.status = extract_status(node)
                 if not (self.plays and self.rating):
                     st = extract_stats(node, root if isinstance(root, dict) else None)
                     if not self.plays and st["plays"]:
@@ -1025,6 +1028,8 @@ class KuKuFM:
                             self.title_local = local_title_from_english(self.title, show_lang)
             except Exception as e:
                 log.warning(f"[title] translation step failed: {e}")
+            if not self.status:
+                log.info(f"[meta] running/completed status not found for '{self.slug}'")
             log.info(f"[title] '{self.slug[:40]}' lang={show_lang or '-'} "
                      f"en={self.title_en!r} local={self.title_local!r}")
             if not (self.plays and self.rating):
@@ -1343,6 +1348,9 @@ class KuKuFM:
 
     def get_rating_text(self) -> str:
         return format_rating(self.rating, self.rating_count)
+
+    def get_status_text(self) -> str:
+        return {"running": "🟢 Running", "completed": "✅ Completed"}.get(self.status, "")
 
     def get_cover_url(self) -> str:
         return self.cover_url

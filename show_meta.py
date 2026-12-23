@@ -209,6 +209,51 @@ def format_rating(rating: Any, count: Any = 0) -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# show status (running / completed)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_STATUS_WORDS = {
+    "ongoing": "running", "running": "running", "incomplete": "running", "notcompleted": "running",
+    "completed": "completed", "complete": "completed", "finished": "completed", "ended": "completed",
+}
+_STATUS_KEYS = {"completionstatus", "showstatus", "seriesstatus", "channelstatus", "contentstatus",
+                "publishstatus", "status"}
+_DONE_FLAGS = {"iscompleted", "iscomplete", "completed", "isshowcompleted", "isfinished"}
+_ONGOING_FLAGS = {"isongoing", "ongoing", "isrunning"}
+_LABEL_KEYS = {"labels", "tags", "badges"}
+
+
+def extract_status(node: Any) -> str:
+    """'running' / 'completed' / '' from a SHOW dict (top level only, never from its episodes).
+    Nothing is guessed: unknown values such as 'live' or 'published' give ''."""
+    if not isinstance(node, dict):
+        return ""
+    for key in ("channel", "show"):
+        if isinstance(node.get(key), dict):
+            node = node[key]
+            break
+    items = {_norm_key(k): v for k, v in node.items()}
+
+    def _word(value: Any) -> str:
+        if isinstance(value, dict):
+            value = value.get("name") or value.get("title") or value.get("label") or value.get("slug")
+        return _STATUS_WORDS.get(_norm_key(value), "") if isinstance(value, str) else ""
+
+    for k in _STATUS_KEYS:
+        if _word(items.get(k)):
+            return _word(items[k])
+    for k, v in items.items():
+        if (k in _DONE_FLAGS or k in _ONGOING_FLAGS) and isinstance(v, (bool, int)) and v in (0, 1):
+            return "completed" if bool(v) == (k in _DONE_FLAGS) else "running"
+    for k in _LABEL_KEYS:
+        if isinstance(items.get(k), list):
+            for v in items[k]:
+                if _word(v):
+                    return _word(v)
+    return ""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # titles
 # ─────────────────────────────────────────────────────────────────────────────
 

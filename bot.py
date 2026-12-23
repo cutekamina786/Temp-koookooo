@@ -3262,6 +3262,8 @@ def _show_card_table_rows(kuku: KuKuFM, mode: str) -> list:
     rows.append(("▶️ Plays", plays_txt or "N/A"))
     rating_txt = kuku.get_rating_text() if hasattr(kuku, "get_rating_text") else ""
     rows.append(("⭐ Rating", rating_txt or "N/A"))
+    status_txt = kuku.get_status_text() if hasattr(kuku, "get_status_text") else ""
+    rows.append(("ℹ️ Status", status_txt or "N/A"))
     rows.append(("✨ Mode", mode.upper()))
     return rows
 
