@@ -1,9 +1,5 @@
-"""Paused stories (Pause / Resume system).
+#Paused stories (Pause / Resume system).
 
-Every user has his own list of paused stories, stored in the bot settings table (which is mirrored to
-MongoDB when MONGO_URL is set) so it survives restarts and redeploys. There is NO limit on how many
-stories a user can pause. One story = one entry: pausing the same story again only updates it.
-"""
 from __future__ import annotations
 
 import hashlib
