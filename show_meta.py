@@ -1,8 +1,4 @@
-"""Show metadata helpers: plays / rating extraction + formatting, English title / local title
-detection and local-language genre -> English genre conversion.
-
-Everything here is pure (no network) and never raises.
-"""
+# Show metadata helpers:
 from __future__ import annotations
 
 import re
